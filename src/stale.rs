@@ -1,6 +1,7 @@
 //! `stale SNAPSHOT`: one HEAD request for each source PDF asks the publisher whether its copy
 //! changed after the snapshot recorded it. No content is downloaded and nothing is written.
 use super::{Result, Source, Sources, metadata_for, read_json};
+use crate::derived::days_in_month;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -22,8 +23,19 @@ struct Head {
     url: String,
 }
 
-fn digits(part: &str, len: usize) -> bool {
-    part.len() == len && part.bytes().all(|b| b.is_ascii_digit())
+/// `part` as a number of exactly `len` digits.
+fn digits(part: &str, len: usize) -> Option<u32> {
+    (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| part.parse().ok())
+        .flatten()
+}
+
+/// True when `year`, `month` (1 to 12) and `day` name a day of the Gregorian calendar.
+fn calendar(year: &str, month: usize, day: &str) -> bool {
+    let (Some(year), Some(day)) = (digits(year, 4), digits(day, 2)) else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
 }
 
 /// An IMF-fixdate such as `Mon, 13 Sep 2021 02:54:11 GMT` as `2021-09-13T02:54:11Z`, which
@@ -33,14 +45,15 @@ fn http_date(text: &str) -> Option<String> {
         return None;
     };
     let month = MONTHS.iter().position(|m| *m == month)? + 1;
-    let clock: Vec<_> = time.split(':').collect();
-    (digits(day, 2) && digits(year, 4) && clock.len() == 3 && clock.iter().all(|p| digits(p, 2)))
-        .then(|| format!("{year}-{month:02}-{day}T{time}Z"))
+    let clock: Vec<_> = time.split(':').map(|part| digits(part, 2)).collect();
+    let valid_clock = matches!(clock[..], [Some(0..=23), Some(0..=59), Some(0..=60)]);
+    (calendar(year, month, day) && valid_clock).then(|| format!("{year}-{month:02}-{day}T{time}Z"))
 }
 
-/// The status and reason for one source. A recorded ETag decides when the publisher sends
-/// one; otherwise a `Last-Modified` after the end of the retrieval date in Australian
-/// Eastern Daylight Time (13:00 UTC that day) marks the source as possibly stale.
+/// The status and reason for one source. A recorded strong ETag decides when the publisher
+/// sends a strong one; otherwise a `Last-Modified` after the retrieval date ends in
+/// Australian Eastern Daylight Time (from 13:00 UTC that day) marks the source as possibly
+/// stale. A weak ETag (`W/`) can match changed bytes, so it never decides.
 fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String) {
     if matches!(head.status, 404 | 410) {
         let reason = format!(
@@ -52,7 +65,10 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String
     if !(200..300).contains(&head.status) {
         return ("unchecked", format!("HTTP {}", head.status));
     }
-    if let (Some(recorded), Some(current)) = (&source.etag, &head.etag) {
+    if let (Some(recorded), Some(current)) = (&source.etag, &head.etag)
+        && !recorded.starts_with("W/")
+        && !current.starts_with("W/")
+    {
         return if recorded == current {
             ("current", "ETag unchanged".into())
         } else {
@@ -66,7 +82,7 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String
         return ("unchecked", "no Last-Modified or recorded ETag".into());
     };
     match http_date(text) {
-        Some(modified) if modified > format!("{retrieved}T13:00:00Z") => (
+        Some(modified) if modified >= format!("{retrieved}T13:00:00Z") => (
             "may_be_stale",
             format!("modified {text}, after the {retrieved} retrieval"),
         ),
@@ -127,9 +143,11 @@ pub(crate) fn check(root: &Path, timeout: Duration) -> Result<Value> {
     let retrieved = sources
         .retrieved_date
         .as_deref()
-        .filter(|date| {
-            let parts: Vec<_> = date.split('-').collect();
-            parts.len() == 3 && digits(parts[0], 4) && digits(parts[1], 2) && digits(parts[2], 2)
+        .filter(|date| match date.split('-').collect::<Vec<_>>()[..] {
+            [year, month, day] => {
+                digits(month, 2).is_some_and(|month| calendar(year, month as usize, day))
+            }
+            _ => false,
         })
         .ok_or("the source manifest records no retrieved_date as YYYY-MM-DD")?;
     let catalogue: Value = read_json(&root.join("catalogue.json"))?;
@@ -235,7 +253,7 @@ mod tests {
             .collect();
         let manifest = json!({"retrieved_date":retrieved,"files":files});
         std::fs::write(root.join("source/manifest.json"), manifest.to_string()).unwrap();
-        let catalogue = json!({"versions":[{"standard":"AASB 101","version_label":"Fabricated","download_url":files[0]["source_url"]}]});
+        let catalogue = json!({"versions":[{"standard":"AASB 101","version_label":"Fabricated","download_url":files.first().map(|f| &f["source_url"])}]});
         std::fs::write(root.join("catalogue.json"), catalogue.to_string()).unwrap();
         root
     }
@@ -254,6 +272,10 @@ mod tests {
             "Mon, 13 Sep 2021 02:54 GMT",
             "Mon, 13 Sep 2021 2:54:11 GMT",
             "Monday, 13-Sep-21 02:54:11 GMT",
+            "Mon, 00 Oct 2026 13:00:01 GMT",
+            "Mon, 29 Feb 2027 02:54:11 GMT",
+            "Mon, 13 Sep 2021 24:00:00 GMT",
+            "Mon, 13 Sep 2021 02:60:11 GMT",
         ] {
             assert_eq!(http_date(text), None, "{text}");
         }
@@ -341,9 +363,22 @@ mod tests {
             url: "u".into(),
         };
         let at = |date| judge(&source, "2026-10-15", &head(date, 200)).0;
-        assert_eq!(at("Thu, 15 Oct 2026 13:00:00 GMT"), "current");
-        assert_eq!(at("Thu, 15 Oct 2026 13:00:01 GMT"), "may_be_stale");
+        // 13:00 UTC is midnight AEDT, when the retrieval date has ended.
+        assert_eq!(at("Thu, 15 Oct 2026 12:59:59 GMT"), "current");
+        assert_eq!(at("Thu, 15 Oct 2026 13:00:00 GMT"), "may_be_stale");
         assert_eq!(at("15 Oct 2026"), "unchecked");
+        // An impossible date would sort before the retrieval date; it is not read.
+        assert_eq!(at("Mon, 00 Oct 2026 13:00:01 GMT"), "unchecked");
+        // A weak ETag can match changed bytes, so the later date decides.
+        let weak: Source = serde_json::from_value(
+            json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1,"etag":"W/\"x\""}),
+        )
+        .unwrap();
+        let tagged = Head {
+            etag: Some("W/\"x\"".into()),
+            ..head("Fri, 16 Oct 2026 01:00:00 GMT", 200)
+        };
+        assert_eq!(judge(&weak, "2026-10-15", &tagged).0, "may_be_stale");
         assert_eq!(
             judge(&source, "2026-10-15", &head("x", 410)).0,
             "may_be_stale"
@@ -387,8 +422,25 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_manifest_is_neither_offline_nor_stale() {
+        let result = check(&snapshot(&[], Some("2026-10-15")), Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            (&result["documents"], &result["offline"]),
+            (&json!(0), &json!(false))
+        );
+        assert_eq!(exit_code(&result), 0);
+    }
+
+    #[test]
     fn a_manifest_without_a_retrieval_date_is_refused() {
-        for date in [None, Some("15 October 2026"), Some("2026-10-1")] {
+        for date in [
+            None,
+            Some("15 October 2026"),
+            Some("2026-10-1"),
+            Some("2026-13-01"),
+            Some("2026-02-29"),
+            Some("2026-1x-01"),
+        ] {
             let root = snapshot(&[("http://127.0.0.1:9/a.pdf", None)], date);
             let error = check(&root, Duration::from_secs(1)).unwrap_err();
             assert_eq!(
