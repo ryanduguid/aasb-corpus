@@ -13,7 +13,8 @@ pub struct Page {
     pub needs_review: bool,
 }
 
-/// The longest request line read, in bytes. A longer line is refused unread past this.
+/// The longest request line kept, in bytes. A longer line is refused; the rest of it is read
+/// and dropped.
 pub const MAX_LINE: usize = 1 << 20;
 
 /// One request line, or the sign that it was longer than the limit or stdin closed.
