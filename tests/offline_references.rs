@@ -388,8 +388,9 @@ fn check_s2_no_network(log: &str) {
 }
 
 /// README: 'No command uploads documents, calls a model provider or downloads
-/// content.' `strace -f` sees any network syscall, from any library or child
-/// process, on one run of every command. That proves these runs, not unexercised
+/// content; only `stale` makes network requests.' `strace -f` sees any network
+/// syscall, from any library or child process, on one run of every other command.
+/// That proves these runs, not unexercised
 /// paths. Without strace the test skips with a message.
 #[cfg(target_os = "linux")]
 #[test]
