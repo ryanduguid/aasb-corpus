@@ -185,7 +185,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// Number of calendar days in `month` (1..=12) of `year`.
-fn days_in_month(year: u32, month: usize) -> u32 {
+pub(crate) fn days_in_month(year: u32, month: usize) -> u32 {
     match month {
         2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
             29

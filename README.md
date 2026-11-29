@@ -19,7 +19,7 @@
 
 Extract local AASB PDFs into page records and search them through a Rust CLI and SQLite FTS5 index. Results retain the source PDF hash, physical PDF page number, original URL and catalogue version metadata. The corpus is a finding aid; selecting an applicable reporting framework or version remains a separate review.
 
-The installed pdf-inspector exposes its extraction and offline OCR through Python, so `tools/extract.py` is the native extraction bridge. `tools/second_reader.py` reads the same PDFs with pypdf, already installed in that environment, to confirm paragraph lookups without a new dependency. Indexing, search, page lookup, quotation checks and verification are Rust. No command uploads documents, calls a model provider or downloads content.
+The installed pdf-inspector exposes its extraction and offline OCR through Python, so `tools/extract.py` is the native extraction bridge. `tools/second_reader.py` reads the same PDFs with pypdf, already installed in that environment, to confirm paragraph lookups without a new dependency. Indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
 
 ## Current local snapshot
 
@@ -148,6 +148,20 @@ Without PAGE the command searches every page of the selected PDF and lists up to
 `mcp SNAPSHOT` serves 8 read-only tools over stdio, one JSON-RPC message a line: `search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote`, `read_aasb_page`, `get_aasb_stats`, `list_aasb_s2_requirements` (the `checklist` command) and `check_aasb_gap_analysis` (`gap-check`, which takes the gap analysis as a `result` object instead of a file path). `build` and `verify` stay command-line only. It accepts the `initialize` handshake of MCP revisions 2025-11-25, 2025-06-18 and 2024-11-05, and refuses JSON-RPC batches, so it does not offer 2025-03-26, which requires them. Each takes the matching command's arguments by name (`document_sha256` for the PDF hash, `context` for `--context`, and `stem` and `paragraphs` as booleans) and returns the JSON that command prints, so the statuses and grades above apply unchanged. The snapshot is fixed at start-up and no tool takes a path; an argument a tool does not declare is refused. A message line over 1 MiB is refused with an `invalid request` error: the server keeps no more than 1 MiB of it, reads and discards the rest up to the line end, then serves the next line. Once serving, the server writes nothing to stderr; a start-up failure, such as an unbuilt snapshot, is reported there before it exits. It makes no network request, but the MCP host sends tool results, page text included, to its model.
 
 Other repositories can invoke this executable or read the SQLite database directly. Search connections are read-only. No consumer repository changes are needed to use the shared snapshot.
+
+### Check whether the snapshot is behind the publisher
+
+```powershell
+& .\target\release\aasb-corpus.exe stale '<snapshot-dir>'
+```
+
+The AASB's site is always current; a snapshot is a copy made on one day. `stale SNAPSHOT` sends one HEAD request to each `source_url` in `source/manifest.json`, following redirects, with 20 seconds for each, and downloads no content. It needs no index. Each source gets a `status` and a `reason`, with its catalogue `versions` (standard and version label), the publisher's `last_modified` and `etag`, and a `final_url` when a redirect ended elsewhere:
+
+- `may_be_stale`: the publisher answers HTTP 404 or 410 for the URL, its strong `ETag` differs from a strong `etag` the manifest records for the file, or, with no such pair to compare, its `Last-Modified` falls after the manifest's `retrieved_date` has ended in Australian Eastern Daylight Time (from 13:00 UTC that day).
+- `current`: the strong `ETag` pair matches, or `Last-Modified` falls before 13:00 UTC on the retrieval date. A weak `ETag` (`W/"…"`) can match changed bytes, so it never decides.
+- `unchecked`: no answer within the time (`offline` is true when no source answered; a manifest with no files is not offline), another HTTP status, or no valid `Last-Modified` and no strong `ETag` pair to compare.
+
+The command exits 2 when any source may be stale, 3 when none may be but some are unchecked, 1 on an error such as a manifest without `retrieved_date`, and 0 when every source is current. A manifest may record each file's `etag` from its download; the `2026-10-15` manifest records none, so its sources are compared by date. A source URL names one compilation, so the check finds a file the publisher changed or removed at that URL; a later compilation published at a new URL is not found, so check the catalogue's version listings too. A change made on the retrieval date itself before 13:00 UTC is not found. On Linux, building needs the OpenSSL development files (`libssl-dev` or `openssl-devel`); Windows and macOS use the system's TLS and certificate store.
 
 ## Rebuild a new snapshot
 

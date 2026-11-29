@@ -14,12 +14,14 @@ use checklist::gap_check;
 mod derived;
 mod mcp;
 mod paragraphs;
+mod stale;
 use aasb_corpus::Page;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Deserialize)]
 struct Sources {
+    retrieved_date: Option<String>,
     files: Vec<Source>,
 }
 #[derive(Deserialize)]
@@ -28,6 +30,7 @@ struct Source {
     source_url: String,
     sha256: String,
     page_count: u32,
+    etag: Option<String>,
 }
 #[derive(Deserialize)]
 struct Extraction {
@@ -1478,13 +1481,16 @@ fn run() -> Result<Value> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.len() < 2 {
         return Err(
-            "usage: aasb-corpus <build|stats|catalogue|search|paragraph|page|verify-quote|verify|checklist|gap-check|mcp> SNAPSHOT [arguments]"
+            "usage: aasb-corpus <build|stats|catalogue|search|paragraph|page|verify-quote|verify|checklist|gap-check|mcp|stale> SNAPSHOT [arguments]"
                 .into(),
         );
     }
     let root = Path::new(&arguments[1]);
     if arguments[0] == "build" && arguments.len() == 2 {
         return build(root);
+    }
+    if arguments[0] == "stale" && arguments.len() == 2 {
+        return stale::check(root, stale::TIMEOUT);
     }
     let connection = open(root)?;
     match arguments[0].as_str() {
@@ -1533,10 +1539,16 @@ fn main() {
         run().map(Some)
     };
     match outcome {
-        Ok(Some(value)) => println!(
-            "{}",
-            serde_json::to_string_pretty(&value).expect("JSON output")
-        ),
+        Ok(Some(value)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).expect("JSON output")
+            );
+            // Only `stale` exits non-zero with a result: 2 for a possibly stale source.
+            if arguments[0] == "stale" {
+                std::process::exit(stale::exit_code(&value));
+            }
+        }
         Ok(None) => {}
         Err(error) => {
             eprintln!("{error}");
