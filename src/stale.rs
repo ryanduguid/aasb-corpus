@@ -46,11 +46,14 @@ fn http_date(text: &str) -> Option<String> {
     };
     let month = MONTHS.iter().position(|m| *m == month)? + 1;
     let clock: Vec<_> = time.split(':').map(|part| digits(part, 2)).collect();
-    // Second 60 is only a leap second, at 23:59:60 UTC.
-    let valid_clock = matches!(
-        clock[..],
-        [Some(0..=23), Some(0..=59), Some(0..=59)] | [Some(23), Some(59), Some(60)]
-    );
+    // Second 60 is only a leap second, inserted at 23:59:60 UTC on a month's last day.
+    let valid_clock = match clock[..] {
+        [Some(0..=23), Some(0..=59), Some(0..=59)] => true,
+        [Some(23), Some(59), Some(60)] => digits(year, 4)
+            .zip(digits(day, 2))
+            .is_some_and(|(year, day)| day == days_in_month(year, month)),
+        _ => false,
+    };
     (calendar(year, month, day) && valid_clock).then(|| format!("{year}-{month:02}-{day}T{time}Z"))
 }
 
@@ -281,6 +284,8 @@ mod tests {
             "Mon, 13 Sep 2021 24:00:00 GMT",
             "Mon, 13 Sep 2021 02:60:11 GMT",
             "Mon, 13 Sep 2021 02:54:60 GMT",
+            "Fri, 16 Oct 2026 23:59:60 GMT",
+            "Tue, 30 Dec 2025 23:59:60 GMT",
         ] {
             assert_eq!(http_date(text), None, "{text}");
         }
