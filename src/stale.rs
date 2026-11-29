@@ -46,7 +46,11 @@ fn http_date(text: &str) -> Option<String> {
     };
     let month = MONTHS.iter().position(|m| *m == month)? + 1;
     let clock: Vec<_> = time.split(':').map(|part| digits(part, 2)).collect();
-    let valid_clock = matches!(clock[..], [Some(0..=23), Some(0..=59), Some(0..=60)]);
+    // Second 60 is only a leap second, at 23:59:60 UTC.
+    let valid_clock = matches!(
+        clock[..],
+        [Some(0..=23), Some(0..=59), Some(0..=59)] | [Some(23), Some(59), Some(60)]
+    );
     (calendar(year, month, day) && valid_clock).then(|| format!("{year}-{month:02}-{day}T{time}Z"))
 }
 
@@ -276,6 +280,7 @@ mod tests {
             "Mon, 29 Feb 2027 02:54:11 GMT",
             "Mon, 13 Sep 2021 24:00:00 GMT",
             "Mon, 13 Sep 2021 02:60:11 GMT",
+            "Mon, 13 Sep 2021 02:54:60 GMT",
         ] {
             assert_eq!(http_date(text), None, "{text}");
         }
@@ -379,6 +384,20 @@ mod tests {
             ..head("Fri, 16 Oct 2026 01:00:00 GMT", 200)
         };
         assert_eq!(judge(&weak, "2026-10-15", &tagged).0, "may_be_stale");
+        let strong = Head {
+            etag: Some("\"x\"".into()),
+            ..head("Fri, 16 Oct 2026 01:00:00 GMT", 200)
+        };
+        assert_eq!(judge(&weak, "2026-10-15", &strong).0, "may_be_stale");
+        let recorded: Source = serde_json::from_value(
+            json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1,"etag":"\"x\""}),
+        )
+        .unwrap();
+        assert_eq!(judge(&recorded, "2026-10-15", &tagged).0, "may_be_stale");
+        assert_eq!(
+            http_date("Wed, 31 Dec 2025 23:59:60 GMT").as_deref(),
+            Some("2025-12-31T23:59:60Z")
+        );
         assert_eq!(
             judge(&source, "2026-10-15", &head("x", 410)).0,
             "may_be_stale"
