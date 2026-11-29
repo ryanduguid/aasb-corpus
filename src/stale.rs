@@ -271,6 +271,10 @@ mod tests {
             http_date("Mon, 13 Sep 2021 02:54:11 GMT").as_deref(),
             Some("2021-09-13T02:54:11Z")
         );
+        assert_eq!(
+            http_date("Wed, 31 Dec 2025 23:59:60 GMT").as_deref(),
+            Some("2025-12-31T23:59:60Z")
+        );
         for text in [
             "Mon, 13 Sep 2021 02:54:11 UTC",
             "Mon, 13 Sept 2021 02:54:11 GMT",
@@ -379,30 +383,6 @@ mod tests {
         assert_eq!(at("15 Oct 2026"), "unchecked");
         // An impossible date would sort before the retrieval date; it is not read.
         assert_eq!(at("Mon, 00 Oct 2026 13:00:01 GMT"), "unchecked");
-        // A weak ETag can match changed bytes, so the later date decides.
-        let weak: Source = serde_json::from_value(
-            json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1,"etag":"W/\"x\""}),
-        )
-        .unwrap();
-        let tagged = Head {
-            etag: Some("W/\"x\"".into()),
-            ..head("Fri, 16 Oct 2026 01:00:00 GMT", 200)
-        };
-        assert_eq!(judge(&weak, "2026-10-15", &tagged).0, "may_be_stale");
-        let strong = Head {
-            etag: Some("\"x\"".into()),
-            ..head("Fri, 16 Oct 2026 01:00:00 GMT", 200)
-        };
-        assert_eq!(judge(&weak, "2026-10-15", &strong).0, "may_be_stale");
-        let recorded: Source = serde_json::from_value(
-            json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1,"etag":"\"x\""}),
-        )
-        .unwrap();
-        assert_eq!(judge(&recorded, "2026-10-15", &tagged).0, "may_be_stale");
-        assert_eq!(
-            http_date("Wed, 31 Dec 2025 23:59:60 GMT").as_deref(),
-            Some("2025-12-31T23:59:60Z")
-        );
         assert_eq!(
             judge(&source, "2026-10-15", &head("x", 410)).0,
             "may_be_stale"
@@ -415,6 +395,31 @@ mod tests {
             judge(&source, "2026-10-15", &silent),
             ("unchecked", "no Last-Modified or recorded ETag".into())
         );
+    }
+
+    #[test]
+    fn a_weak_etag_on_either_side_leaves_the_date_to_decide() {
+        // A weak ETag can match changed bytes, so the later date decides.
+        let source = |etag: &str| -> Source {
+            serde_json::from_value(
+                json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1,"etag":etag}),
+            )
+            .unwrap()
+        };
+        let head = |etag: &str| Head {
+            status: 200,
+            last_modified: Some("Fri, 16 Oct 2026 01:00:00 GMT".into()),
+            etag: Some(etag.into()),
+            url: "u".into(),
+        };
+        for (recorded, served) in [
+            ("W/\"x\"", "W/\"x\""),
+            ("W/\"x\"", "\"x\""),
+            ("\"x\"", "W/\"x\""),
+        ] {
+            let status = judge(&source(recorded), "2026-10-15", &head(served)).0;
+            assert_eq!(status, "may_be_stale", "{recorded} then {served}");
+        }
     }
 
     #[test]
