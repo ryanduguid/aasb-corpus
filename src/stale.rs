@@ -4,12 +4,17 @@ use super::{Result, Source, Sources, metadata_for, read_json};
 use crate::derived::days_in_month;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use ureq::ResponseExt;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// Each request's whole budget, redirects included.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(20);
+/// The whole run's budget; a source not yet requested when it ends is `unchecked`.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(180);
+/// Requests in flight at once, few enough to stay polite to the publisher.
+const WORKERS: usize = 4;
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -57,10 +62,23 @@ fn http_date(text: &str) -> Option<String> {
     (calendar(year, month, day) && valid_clock).then(|| format!("{year}-{month:02}-{day}T{time}Z"))
 }
 
+/// The day before a valid `YYYY-MM-DD` date, in the same form.
+fn day_before(date: &str) -> String {
+    let [year, month, day] = [&date[..4], &date[5..7], &date[8..]].map(|n| digits(n, n.len()));
+    let (year, month, day) = match (year.unwrap_or(0), month.unwrap_or(1), day.unwrap_or(1)) {
+        (year, 1, 1) => (year - 1, 12, 31),
+        (year, month, 1) => (year, month - 1, days_in_month(year, month as usize - 1)),
+        (year, month, day) => (year, month, day - 1),
+    };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// The status and reason for one source. A recorded strong ETag decides when the publisher
 /// sends a strong one; otherwise a `Last-Modified` after the retrieval date ends in
 /// Australian Eastern Daylight Time (from 13:00 UTC that day) marks the source as possibly
-/// stale. A weak ETag (`W/`) can match changed bytes, so it never decides.
+/// stale. One on the retrieval date itself is `unchecked`: the manifest records no time, so
+/// whether the change came before or after the download is not known. A weak ETag (`W/`)
+/// can match changed bytes, so it never decides.
 fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String) {
     if matches!(head.status, 404 | 410) {
         let reason = format!(
@@ -93,13 +111,28 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String
             "may_be_stale",
             format!("modified {text}, after the {retrieved} retrieval"),
         ),
+        Some(modified) if modified >= format!("{}T13:00:00Z", day_before(retrieved)) => (
+            "unchecked",
+            format!(
+                "modified {text}, on the {retrieved} retrieval date: before or after the download is not known"
+            ),
+        ),
         Some(_) => ("current", format!("not modified since {retrieved}")),
         None => ("unchecked", format!("Last-Modified not read: {text}")),
     }
 }
 
-fn head(agent: &ureq::Agent, url: &str) -> std::result::Result<Head, ureq::Error> {
-    let response = agent.head(url).call()?;
+fn head(
+    agent: &ureq::Agent,
+    url: &str,
+    timeout: Duration,
+) -> std::result::Result<Head, ureq::Error> {
+    let response = agent
+        .head(url)
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .call()?;
     let header = |name| {
         let value = response.headers().get(name)?;
         value.to_str().ok().map(str::to_owned)
@@ -112,12 +145,14 @@ fn head(agent: &ureq::Agent, url: &str) -> std::result::Result<Head, ureq::Error
     })
 }
 
-/// One source's result, and whether the publisher answered at all.
+/// One source's result within `timeout`, and whether the publisher answered at all. A zero
+/// `timeout` sends no request.
 fn source_result(
     agent: &ureq::Agent,
     catalogue: &Value,
     source: &Source,
     retrieved: &str,
+    timeout: Duration,
 ) -> (Value, bool) {
     let versions: Vec<Value> = metadata_for(catalogue, &[source])
         .iter()
@@ -125,7 +160,12 @@ fn source_result(
         .collect();
     let mut result = json!({"filename":source.filename,"source_url":source.source_url,
         "sha256":source.sha256,"versions":versions});
-    let head = match head(agent, &source.source_url) {
+    if timeout.is_zero() {
+        result["status"] = json!("unchecked");
+        result["reason"] = json!("not requested: the run's deadline had passed");
+        return (result, false);
+    }
+    let head = match head(agent, &source.source_url, timeout) {
         Ok(head) => head,
         Err(error) => {
             result["status"] = json!("unchecked");
@@ -144,8 +184,22 @@ fn source_result(
     (result, true)
 }
 
-/// Checks every source URL in the snapshot's manifest, each within `timeout`.
-pub(crate) fn check(root: &Path, timeout: Duration) -> Result<Value> {
+/// An agent on the system's TLS and certificate store that returns every HTTP status.
+fn agent() -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .tls_config(tls)
+        .build()
+        .into()
+}
+
+/// Checks every source URL in the snapshot's manifest, `WORKERS` at a time, each within
+/// `timeout` and all within `deadline`. Results keep the manifest's order.
+pub(crate) fn check(root: &Path, timeout: Duration, deadline: Duration) -> Result<Value> {
     let sources: Sources = read_json(&root.join("source/manifest.json"))?;
     let retrieved = sources
         .retrieved_date
@@ -158,21 +212,32 @@ pub(crate) fn check(root: &Path, timeout: Duration) -> Result<Value> {
         })
         .ok_or("the source manifest records no retrieved_date as YYYY-MM-DD")?;
     let catalogue: Value = read_json(&root.join("catalogue.json"))?;
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .tls_config(tls)
-        .build()
-        .into();
-    let (results, answers): (Vec<Value>, Vec<bool>) = sources
-        .files
-        .iter()
-        .map(|source| source_result(&agent, &catalogue, source, retrieved))
-        .unzip();
+    let agent = agent();
+    let (next, deadline) = (AtomicUsize::new(0), Instant::now() + deadline);
+    let worker = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(source) = sources.files.get(index) else {
+                return done;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            let timeout = timeout.min(left);
+            done.push((
+                index,
+                source_result(&agent, &catalogue, source, retrieved, timeout),
+            ));
+        }
+    };
+    let mut done: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS).map(|_| scope.spawn(worker)).collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    let (results, answers): (Vec<Value>, Vec<bool>) = done.into_iter().map(|(_, r)| r).unzip();
     let answered = answers.contains(&true);
     let count = |status: &str| results.iter().filter(|r| r["status"] == status).count();
     Ok(
@@ -306,7 +371,7 @@ mod tests {
             urls.iter().map(|u| (u.as_str(), None)).collect();
         files[3].1 = Some("\"a\"");
         let root = snapshot(&files, Some("2026-10-15"));
-        let result = check(&root, Duration::from_secs(5)).unwrap();
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
         let sources = result["sources"].as_array().unwrap();
         let statuses = sources.iter().map(|s| json!([s["status"], s["reason"]]));
         assert_eq!(
@@ -354,7 +419,7 @@ mod tests {
             &[(&old, Some("\"z\"")), (&tagged, Some("\"b\""))],
             Some("2026-10-15"),
         );
-        let result = check(&root, Duration::from_secs(5)).unwrap();
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
         // The publisher sends no ETag for old.pdf, so its date decides.
         assert_eq!(
             result["sources"][0]["reason"],
@@ -364,22 +429,57 @@ mod tests {
         assert_eq!(exit_code(&result), 0);
     }
 
-    #[test]
-    fn a_retrieval_day_change_before_13_00_utc_is_current() {
-        let source: Source = serde_json::from_value(
+    fn bare_source() -> Source {
+        serde_json::from_value(
             json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1}),
         )
-        .unwrap();
-        let head = |date: &str, status| Head {
+        .unwrap()
+    }
+
+    fn dated(date: &str, status: u16) -> Head {
+        Head {
             status,
             last_modified: Some(date.into()),
             etag: None,
             url: "u".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_change_on_the_retrieval_date_is_unchecked() {
+        let (source, head) = (bare_source(), dated);
+        let at = |retrieved, date| judge(&source, retrieved, &head(date, 200));
+        // The retrieval date in AEDT runs from 13:00 UTC the day before to 13:00 UTC that
+        // day; the manifest records no time, so a change within it may follow the download.
+        for (retrieved, date, status) in [
+            ("2026-10-15", "Wed, 14 Oct 2026 12:59:59 GMT", "current"),
+            ("2026-10-15", "Wed, 14 Oct 2026 13:00:00 GMT", "unchecked"),
+            ("2026-10-15", "Thu, 15 Oct 2026 12:59:59 GMT", "unchecked"),
+            (
+                "2026-10-15",
+                "Thu, 15 Oct 2026 13:00:00 GMT",
+                "may_be_stale",
+            ),
+            ("2026-03-01", "Sat, 28 Feb 2026 12:59:59 GMT", "current"),
+            ("2026-03-01", "Sat, 28 Feb 2026 13:00:00 GMT", "unchecked"),
+            ("2027-01-01", "Thu, 31 Dec 2026 12:59:59 GMT", "current"),
+            ("2027-01-01", "Thu, 31 Dec 2026 13:00:00 GMT", "unchecked"),
+        ] {
+            assert_eq!(at(retrieved, date).0, status, "{date} for {retrieved}");
+        }
+        assert_eq!(
+            at("2026-10-15", "Thu, 15 Oct 2026 04:00:00 GMT").1,
+            concat!(
+                "modified Thu, 15 Oct 2026 04:00:00 GMT, on the 2026-10-15 retrieval date: ",
+                "before or after the download is not known"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unread_date_or_no_date_is_unchecked_and_a_removed_url_may_be_stale() {
+        let (source, head) = (bare_source(), dated);
         let at = |date| judge(&source, "2026-10-15", &head(date, 200)).0;
-        // 13:00 UTC is midnight AEDT, when the retrieval date has ended.
-        assert_eq!(at("Thu, 15 Oct 2026 12:59:59 GMT"), "current");
-        assert_eq!(at("Thu, 15 Oct 2026 13:00:00 GMT"), "may_be_stale");
         assert_eq!(at("15 Oct 2026"), "unchecked");
         // An impossible date would sort before the retrieval date; it is not read.
         assert_eq!(at("Mon, 00 Oct 2026 13:00:01 GMT"), "unchecked");
@@ -428,7 +528,7 @@ mod tests {
         let refused = format!("http://{}/a.pdf", closed.local_addr().unwrap());
         drop(closed);
         let root = snapshot(&[(&refused, None)], Some("2026-10-15"));
-        let result = check(&root, Duration::from_secs(5)).unwrap();
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
         assert_eq!(result["sources"][0]["status"], "unchecked");
         assert_eq!(result["offline"], true);
         assert_eq!(exit_code(&result), 3);
@@ -437,7 +537,7 @@ mod tests {
         let slow = format!("http://{}/a.pdf", silent.local_addr().unwrap());
         let root = snapshot(&[(&slow, None)], Some("2026-10-15"));
         let started = std::time::Instant::now();
-        let result = check(&root, Duration::from_millis(300)).unwrap();
+        let result = check(&root, Duration::from_millis(300), Duration::from_secs(60)).unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(result["sources"][0]["status"], "unchecked");
         assert!(
@@ -451,8 +551,82 @@ mod tests {
     }
 
     #[test]
+    fn slow_answers_overlap_at_most_4_at_a_time_and_keep_the_manifest_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (open_seen, most_seen) = (Arc::clone(&open), Arc::clone(&most));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(std::result::Result::ok) {
+                let (open, most) = (Arc::clone(&open_seen), Arc::clone(&most_seen));
+                std::thread::spawn(move || {
+                    let request = BufReader::new(&stream).lines().next().unwrap().unwrap();
+                    most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    // A later source answers sooner, so answers arrive out of order.
+                    let index: u64 = request[6..7].parse().unwrap();
+                    std::thread::sleep(Duration::from_millis(600 - 50 * index));
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                });
+            }
+        });
+        let urls: Vec<String> = (0..8).map(|i| format!("{base}/{i}.pdf")).collect();
+        let files: Vec<_> = urls.iter().map(|u| (u.as_str(), None)).collect();
+        let root = snapshot(&files, Some("2026-10-15"));
+        let started = Instant::now();
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
+        // One at a time the 8 answers take over 3.4 s; 4 at a time about 1 s.
+        assert!(started.elapsed() < Duration::from_secs(2), "{result}");
+        assert_eq!(most.load(Ordering::SeqCst), WORKERS);
+        let order: Vec<Value> = result["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["source_url"].clone())
+            .collect();
+        assert_eq!(order, urls.iter().map(|u| json!(u)).collect::<Vec<_>>());
+        assert_eq!(exit_code(&result), 0, "{result}");
+    }
+
+    #[test]
+    fn the_deadline_bounds_the_run_and_leaves_the_rest_unrequested() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.pdf", silent.local_addr().unwrap());
+        let root = snapshot(&[(url.as_str(), None); 10], Some("2026-10-15"));
+        let started = Instant::now();
+        // Each request may take 20 s, but the run may take 0.5 s.
+        let result = check(&root, TIMEOUT, Duration::from_millis(500)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{result}");
+        let sources = result["sources"].as_array().unwrap();
+        assert!(
+            sources.iter().all(|s| s["status"] == "unchecked"),
+            "{result}"
+        );
+        assert!(
+            sources[0]["reason"].as_str().unwrap().contains("timeout"),
+            "{result}"
+        );
+        assert_eq!(
+            sources[9]["reason"],
+            "not requested: the run's deadline had passed"
+        );
+        assert_eq!(result["offline"], true);
+        assert_eq!(exit_code(&result), 3);
+        drop(silent);
+    }
+
+    #[test]
     fn an_empty_manifest_is_neither_offline_nor_stale() {
-        let result = check(&snapshot(&[], Some("2026-10-15")), Duration::from_secs(1)).unwrap();
+        let result = check(
+            &snapshot(&[], Some("2026-10-15")),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert_eq!(
             (&result["documents"], &result["offline"]),
             (&json!(0), &json!(false))
@@ -471,7 +645,7 @@ mod tests {
             Some("2026-1x-01"),
         ] {
             let root = snapshot(&[("http://127.0.0.1:9/a.pdf", None)], date);
-            let error = check(&root, Duration::from_secs(1)).unwrap_err();
+            let error = check(&root, Duration::from_secs(1), Duration::from_secs(60)).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "the source manifest records no retrieved_date as YYYY-MM-DD"
