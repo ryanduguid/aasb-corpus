@@ -1490,7 +1490,7 @@ fn run() -> Result<Value> {
         return build(root);
     }
     if arguments[0] == "stale" && arguments.len() == 2 {
-        return stale::check(root, stale::TIMEOUT);
+        return stale::check(root, stale::TIMEOUT, stale::DEADLINE);
     }
     let connection = open(root)?;
     match arguments[0].as_str() {
