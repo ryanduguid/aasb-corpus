@@ -444,38 +444,35 @@ fn every_command_makes_no_network_syscall() {
     check_s2_no_network(log);
 }
 
-/// The same trace catches a network syscall: this test binary, run under it,
-/// opens a socket in `opens_a_socket`.
+/// The same trace catches a network syscall: `stale`, the one command that makes
+/// network requests, asks a closed local port for the fixture's source.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_no_network_trace_catches_a_socket() {
+fn the_no_network_trace_catches_stale() {
     if Command::new("strace").arg("-V").output().is_err() {
         eprintln!("skipped: strace is not installed");
         return;
     }
-    let fixture = Fixture::new();
-    let log = fixture.0.join("socket.strace");
+    let fixture = Fixture::with(&DOCUMENTS[..1]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let path = fixture.0.join("source/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["retrieved_date"] = json!("2026-10-15");
+    manifest["files"][0]["source_url"] = json!(format!("http://{closed}/old.pdf"));
+    write_json(&path, manifest);
+    let log = fixture.0.join("stale.strace");
     let log = log.to_str().unwrap();
-    let output = strace(log)
-        .arg(std::env::current_exe().unwrap())
-        .args(["opens_a_socket", "--exact", "--ignored"])
+    strace(log)
+        .arg(env!("CARGO_BIN_EXE_aasb-corpus"))
+        .args(["stale", fixture.0.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
     let trace = fs::read_to_string(log).unwrap();
-    assert!(trace.contains("socket("), "{trace}");
+    assert!(trace.contains("connect("), "{trace}");
     assert!(!only_own_execve(&trace), "{trace}");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "the_no_network_trace_catches_a_socket runs it under strace"]
-fn opens_a_socket() {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 }
 
 /// One `tools/call` request per tool, ids 3 to 6, over the fabricated "new" PDF.
