@@ -1712,6 +1712,7 @@ mod tests {
         .unwrap();
         assert_eq!(partial["grade"], "partial");
         assert_eq!(partial["matched_words"], 6);
+        assert_eq!(grade_rank(&partial), (1, 6));
         assert_eq!(partial["quote_words"], 10);
         assert_eq!(partial["first_matched_word"], 3);
         assert_eq!(grade("the lease liability differs", text), "none");
@@ -2075,14 +2076,77 @@ mod tests {
         connection
             .execute("INSERT INTO documents VALUES(?1,1,'[]','[]',?1)", [&sha])
             .unwrap();
+        for (page, text) in [(1, "\n\t\u{a0}"), (2, "Reviewable text")] {
+            connection
+                .execute(
+                    "INSERT INTO pages(document_sha256,page,text,text_sha256,provenance,needs_review)
+                    VALUES(?1,?2,?3,?4,'native',1)",
+                    params![sha, page, text, hash(text.as_bytes())],
+                )
+                .unwrap();
+        }
+        assert_eq!(stats(&connection).unwrap()["empty_pages"], 1);
+    }
+
+    #[test]
+    fn catalogue_handles_legacy_documents_and_caps_citations_by_kind() {
+        let connection = search_fixture();
+        connection.execute_batch("PRAGMA user_version=3;").unwrap();
+        let documents = matching_documents(&connection, &QueryOptions::default()).unwrap();
+        assert_eq!(documents.len(), 3);
+        assert!(documents[0].get("validity").is_none());
+
+        for (line, kind) in (1..=21)
+            .map(|line| (line, "standard"))
+            .chain([(1, "other")])
+        {
+            connection
+                .execute(
+                    "INSERT INTO citations(citing_document_sha256,pdf_page,line,cited_standard,cited_label,kind)
+                    VALUES(?1,1,?2,'AASB16','35',?3)",
+                    params!["a".repeat(64), line, kind],
+                )
+                .unwrap();
+        }
+        let citations = cited_by(&connection, &[json!({"standard":"AASB 16"})], "35").unwrap();
+        assert_eq!(citations["total"], 22);
+        assert_eq!(citations["truncated"], true);
+        assert_eq!(citations["standards"].as_array().unwrap().len(), 20);
+        assert_eq!(citations["other"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn derived_checks_reject_invalid_stored_row_types() {
+        let (root, connection, sha) = paragraph_fixture();
         connection
-            .execute(
-                "INSERT INTO pages(document_sha256,page,text,text_sha256,provenance,needs_review)
-            VALUES(?1,1,?2,?3,'native',1)",
-                params![sha, "\n\t\u{a0}", hash("\n\t\u{a0}".as_bytes())],
+            .execute("UPDATE pages SET provenance=x'FF'", [])
+            .unwrap();
+        let page_error = document_pages(&connection, &sha).err().unwrap();
+        connection
+            .execute_batch(
+                "UPDATE pages SET provenance='native'; UPDATE documents SET metadata=x'FF';",
             )
             .unwrap();
-        assert_eq!(stats(&connection).unwrap()["empty_pages"], 1);
+        let metadata_error = check_derived(&root, &connection).unwrap_err();
+        connection
+            .execute(
+                "INSERT INTO citations(citing_document_sha256,pdf_page,line,cited_standard,cited_label,kind)
+                 VALUES(?1,'invalid',1,'AASB 16','35','standard')",
+                [&sha],
+            )
+            .unwrap();
+        let citation_error = check_citations(&connection, &sha, "[]", &[]).unwrap_err();
+        for (error, column) in [
+            (page_error, "provenance"),
+            (metadata_error, "metadata"),
+            (citation_error, "pdf_page"),
+        ] {
+            assert!(
+                matches!(error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::InvalidColumnType(_, name, _)) if name == column),
+                "{error}"
+            );
+        }
     }
 
     fn search_fixture() -> Connection {
