@@ -1,0 +1,35 @@
+name: Release
+
+# A v* tag on main's head publishes one immutable release: the source archives
+# and an aasb-corpus executable for each target, with SHA256SUMS, SBOMs and
+# attestations. It ships the tool only; no AASB document or snapshot.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    permissions:
+      actions: read
+      attestations: write
+      contents: write
+      id-token: write
+    uses: ryanduguid/release-policy/.github/workflows/release-binary.yml@d7039efe6d8c441f1f213c674902909e80535599
+    with:
+      artifact-stem: aasb-corpus
+      required-checks: |
+        .github/workflows/no-ai-attribution.yml: Attribution policy / Attribution policy runner
+        .github/workflows/ci.yml: rust (ubuntu-latest)
+        .github/workflows/ci.yml: rust (windows-latest)
+        .github/workflows/ci.yml: python
+        .github/workflows/ci.yml: upload coverage to Codecov
+        .github/workflows/codeql.yml: Analyze (actions)
+        .github/workflows/codeql.yml: Analyze (python)
+        .github/workflows/codeql.yml: Analyze (rust)
+        .github/workflows/fuzz.yml: lint the fuzz targets
+        .github/workflows/fuzz.yml: fuzz pages_line
+        .github/workflows/fuzz.yml: fuzz mcp_line

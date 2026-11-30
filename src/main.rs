@@ -1532,6 +1532,10 @@ fn run() -> Result<Value> {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments == ["--version"] {
+        println!("aasb-corpus {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     // The server owns stdout, so it prints no result of its own.
     let outcome = if arguments.len() == 2 && arguments[0] == "mcp" {
         mcp::serve(Path::new(&arguments[1])).map(|()| None)
