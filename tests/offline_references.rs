@@ -1232,6 +1232,19 @@ fn the_gap_check_command_and_tool_accept_a_complete_answer_and_refuse_the_rest()
 }
 
 #[test]
+fn the_version_flag_prints_the_package_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_aasb-corpus"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("aasb-corpus {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn the_command_line_refuses_missing_and_unknown_commands() {
     let fixture = Fixture::new();
     fixture.call("build", &[]);
