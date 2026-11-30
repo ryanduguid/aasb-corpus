@@ -42,31 +42,29 @@ fn tools() -> Value {
     );
     let document =
         json!({"type": "string", "description": "The document_sha256 of one captured PDF"});
-    let mut tools = json!([
-        {"name": "search_aasb_pages",
+    let mut tools = vec![
+        json!({"name": "search_aasb_pages",
          "description": "Rank pages of the captured AASB PDFs for a query, with physical page numbers and version metadata.",
          "inputSchema": {"type": "object", "properties": search_properties, "required": ["query"], "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}},
-        {"name": "list_aasb_documents",
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+        json!({"name": "list_aasb_documents",
          "description": "List captured documents with their hashes, aliases and version labels. Catalogue dates do not determine applicability.",
          "inputSchema": {"type": "object", "properties": filters, "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}},
-        {"name": "read_aasb_paragraph",
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+        json!({"name": "read_aasb_paragraph",
          "description": "Look up a paragraph label in one captured PDF; only status found is a located source span.",
          "inputSchema": {"type": "object", "properties": {"document_sha256": document, "label": {"type": "string", "description": "Such as 26, B19, Aus25.1 or BC1"},
                          "context": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Neighbouring paragraphs to return on each side"}},
                          "required": ["document_sha256", "label"], "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}},
-        {"name": "verify_aasb_quote",
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+        json!({"name": "verify_aasb_quote",
          "description": "Grade a case-sensitive quotation against a captured PDF; verified is true only for an exact match on the named page. A quotation over 2,048 words is refused.",
          "inputSchema": {"type": "object", "properties": {"document_sha256": document, "page": {"type": "integer", "minimum": 1}, "quote": {"type": "string", "maxLength": 16384}},
                          "required": ["document_sha256", "quote"], "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}}
-    ]);
-    if let Some(list) = tools.as_array_mut() {
-        list.extend(more_tools(&document));
-    }
-    tools
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+    ];
+    tools.extend(more_tools(&document));
+    Value::Array(tools)
 }
 
 /// The page, stats and AASB S2 tools, which take only a document hash or nothing.

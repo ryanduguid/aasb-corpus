@@ -356,6 +356,35 @@ mod tests {
         assert!(found.iter().all(|r| r.get("text").is_none()));
     }
 
+    #[test]
+    fn checklist_skips_fragments_without_a_page_and_rejects_invalid_rows() {
+        let mut requirement = row("13", 9, "An entity shall disclose fabricated risks.");
+        requirement.4["fragments"][0]["pdf_page"] = Value::Null;
+        assert_eq!(
+            unlisted_pages(
+                &[(9, requirement.3.clone())],
+                &[requirement],
+                &[0],
+                &BTreeSet::new()
+            ),
+            [9]
+        );
+
+        let connection = Connection::open_in_memory().unwrap();
+        crate::schema(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO documents VALUES('sample',1,'[]','[]','sample');
+                 INSERT INTO pages(document_sha256,page,text,text_sha256,provenance,needs_review)
+                 VALUES('sample','invalid','text','sample','native',0);
+                 INSERT INTO paragraphs(document_sha256,ordinal,label,pdf_page,needs_review,candidate,text)
+                 VALUES('sample',1,'13','invalid',0,'{}','text');",
+            )
+            .unwrap();
+        assert!(stored_rows(&connection, "sample").is_err());
+        assert!(stored_pages(&connection, "sample").is_err());
+    }
+
     /// The shape of the deleted text's first page.
     const DELETED_PAGE: &str = "## Deleted IFRS S2 text\n*Deleted IFRS S2 text is not part of AASB S2.*\n32 An entity shall disclose fabricated industry metrics.\n**AASB S2-compiled DELETED IFRS S2 TEXT**";
 

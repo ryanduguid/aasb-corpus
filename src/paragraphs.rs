@@ -1639,6 +1639,27 @@ mod tests {
     }
 
     #[test]
+    fn footnote_continuations_and_embedded_paragraph_labels_are_distinguished() {
+        let wrapped = ["Body text.", "91 Fabricated footnote.", "Continuation."];
+        assert!(at_page_foot(true, &wrapped, 1, 0, "91"));
+        let followed_by_label = [wrapped[0], wrapped[1], "92 Next paragraph."];
+        assert!(!at_page_foot(true, &followed_by_label, 1, 0, "91"));
+        assert_eq!(
+            later_line_labels(None, "Body text. C4 Next paragraph.", 0, &[]),
+            ["C4"]
+        );
+        assert!(later_line_labels(None, "Body text.** C4 Next paragraph.", 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn review_flag_accepts_legacy_candidates_without_a_reason_list() {
+        let mut result = json!({"status":"found","candidates":[{"needs_review":false}]});
+        flag_for_review(&mut result, "Fragment has no words.");
+        assert_eq!(result["status"], "needs_review");
+        assert_eq!(result["candidates"][0]["needs_review"], true);
+    }
+
+    #[test]
     fn a_label_alone_in_a_table_rows_first_cell_anchors_in_sequence() {
         // The shape extraction gives a paragraph laid out beside a table's last row.
         let text = "**3 This Standard applies to:**\n\n**(a) fabricated risks, which are:**\n\n|||(i)|fabricated physical risks; and|\n|---|---|---|---|\n||(b)|(ii) fabricated opportunities.|fabricated transition risks; and|\n|4|Fabricated risks that cannot affect prospects are outside its scope.|||\n\n## Fabricated heading\n\n**5 The fabricated objective.**";
