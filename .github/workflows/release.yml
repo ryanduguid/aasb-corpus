@@ -18,7 +18,7 @@ jobs:
       attestations: write
       contents: write
       id-token: write
-    uses: ryanduguid/release-policy/.github/workflows/release-binary.yml@d7039efe6d8c441f1f213c674902909e80535599
+    uses: ryanduguid/release-policy/.github/workflows/release-binary.yml@c804e3f9ddfbb9ca86963680ea52d1f97ce6c4be # v0.6.0
     with:
       artifact-stem: aasb-corpus
       required-checks: |
