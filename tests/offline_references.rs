@@ -308,11 +308,36 @@ fn stem_is_a_search_flag_with_no_value_and_only_one_use() {
     }
 }
 
+/// Traces network syscalls and process starts, not signal deliveries: OpenSSL on
+/// aarch64 musl probes CPU features by catching SIGILL.
+#[cfg(target_os = "linux")]
+fn strace(log: &str) -> Command {
+    let mut strace = Command::new("strace");
+    strace.args([
+        "-f",
+        "-qq",
+        "-e",
+        "trace=%network,execve",
+        "-e",
+        "signal=none",
+        "-o",
+        log,
+    ]);
+    strace
+}
+
+/// The binary's own execve shows the tracer was attached; any other line is a
+/// network syscall or a child process.
+#[cfg(target_os = "linux")]
+fn only_own_execve(trace: &str) -> bool {
+    let calls: Vec<&str> = trace.lines().collect();
+    calls.len() == 1 && calls[0].contains("execve(") && calls[0].ends_with("= 0")
+}
+
 #[cfg(target_os = "linux")]
 fn assert_no_network_commands(log: &str, cases: &[(Vec<&str>, String, Option<usize>)]) {
     for (command, input, mcp_replies) in cases {
-        let mut child = Command::new("strace")
-            .args(["-f", "-qq", "-e", "trace=%network,execve", "-o", log])
+        let mut child = strace(log)
             .arg(env!("CARGO_BIN_EXE_aasb-corpus"))
             .args(command)
             .stdin(Stdio::piped())
@@ -347,15 +372,8 @@ fn assert_no_network_commands(log: &str, cases: &[(Vec<&str>, String, Option<usi
                 "{replies:?}"
             );
         }
-        // The binary's own execve shows the tracer was attached; anything more is
-        // a network syscall or a child process.
         let trace = fs::read_to_string(log).unwrap();
-        let calls: Vec<&str> = trace.lines().collect();
-        assert_eq!(calls.len(), 1, "{}: {trace}", command[0]);
-        assert!(
-            calls[0].contains("execve(") && calls[0].ends_with("= 0"),
-            "{trace}"
-        );
+        assert!(only_own_execve(&trace), "{}: {trace}", command[0]);
     }
 }
 
@@ -424,6 +442,37 @@ fn every_command_makes_no_network_syscall() {
         ],
     );
     check_s2_no_network(log);
+}
+
+/// The same trace catches a network syscall: `stale`, the one command that makes
+/// network requests, asks a closed local port for the fixture's source.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_no_network_trace_catches_stale() {
+    if Command::new("strace").arg("-V").output().is_err() {
+        eprintln!("skipped: strace is not installed");
+        return;
+    }
+    let fixture = Fixture::with(&DOCUMENTS[..1]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let path = fixture.0.join("source/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["retrieved_date"] = json!("2026-10-15");
+    manifest["files"][0]["source_url"] = json!(format!("http://{closed}/old.pdf"));
+    write_json(&path, manifest);
+    let log = fixture.0.join("stale.strace");
+    let log = log.to_str().unwrap();
+    strace(log)
+        .arg(env!("CARGO_BIN_EXE_aasb-corpus"))
+        .args(["stale", fixture.0.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(trace.contains("connect("), "{trace}");
+    assert!(!only_own_execve(&trace), "{trace}");
 }
 
 /// One `tools/call` request per tool, ids 3 to 6, over the fabricated "new" PDF.

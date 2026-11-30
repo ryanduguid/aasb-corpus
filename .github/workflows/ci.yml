@@ -110,6 +110,35 @@ jobs:
         if: github.event_name != 'pull_request'
         run: cargo build --locked --release
 
+  # The release ships an aarch64 musl executable; its tests run here first.
+  rust-arm:
+    name: rust (ubuntu-24.04-arm, aarch64-unknown-linux-musl)
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain and the musl target
+        run: rustup toolchain install && rustup target add aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # strace is installed so the no-network test runs rather than skips.
+      - name: Install the musl C toolchain and strace
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools strace
+
+      - name: Run the tests on the aarch64 musl target
+        run: cargo test --locked --target aarch64-unknown-linux-musl
+
   python:
     permissions:
       contents: read
