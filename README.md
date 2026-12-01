@@ -13,13 +13,34 @@
 [![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/ryanduguid/aasb-corpus.svg)](https://scorecard.dev/viewer/?uri=github.com/ryanduguid/aasb-corpus)<br>
 [![licence: Apache-2.0](.github/assets/badges/licence.svg)](LICENSE)
 
-[Current local snapshot](#current-local-snapshot) · [Run](#run) · [Rebuild a new snapshot](#rebuild-a-new-snapshot) · [Checks](#checks) · [Reuse and licence](#reuse-and-licence)
+[Install](#install-and-connect-an-mcp-client) · [Current local snapshot](#current-local-snapshot) · [Run](#run) · [Rebuild a new snapshot](#rebuild-a-new-snapshot) · [Checks](#checks) · [Reuse and licence](#reuse-and-licence)
 
 </div>
 
 Extract local AASB PDFs into page records and search them through a Rust CLI and SQLite FTS5 index. Results retain the source PDF hash, physical PDF page number, original URL and catalogue version metadata. The corpus is a finding aid; selecting an applicable reporting framework or version remains a separate review.
 
 The installed pdf-inspector exposes its extraction and offline OCR through Python, so `tools/extract.py` is the native extraction bridge. `tools/second_reader.py` reads the same PDFs with pypdf, already installed in that environment, to confirm paragraph lookups without a new dependency. Indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
+
+## Install and connect an MCP client
+
+```sh
+cargo install --git https://github.com/ryanduguid/aasb-corpus --locked aasb-corpus
+```
+
+This needs Rust 1.99 or later (and `libssl-dev` or `openssl-devel` on Linux). It installs the `aasb-corpus` executable; the snapshot it searches is built locally (see [Run](#run)). Then point an MCP client at the snapshot directory:
+
+```json
+{
+  "mcpServers": {
+    "aasb-corpus": {
+      "command": "aasb-corpus",
+      "args": ["mcp", "/path/to/snapshot"]
+    }
+  }
+}
+```
+
+`mcp SNAPSHOT` is the command's real form; see [Serve an MCP client](#serve-an-mcp-client) for its 8 read-only tools.
 
 ## Current local snapshot
 
