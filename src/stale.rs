@@ -308,7 +308,13 @@ mod tests {
         match path {
             "/old.pdf" => "200 OK\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into(),
             "/new.pdf" => "200 OK\r\nLast-Modified: Thu, 15 Oct 2026 13:00:01 GMT".into(),
-            "/moved.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/old.pdf"),
+            "/moved.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/folder/moved.pdf"),
+            "/elsewhere.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/home"),
+            "/case.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/CASE.pdf"),
+            "/query.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/query.pdf?v=2#top"),
+            "/folder/moved.pdf" | "/home" | "/CASE.pdf" | "/query.pdf?v=2" => {
+                "200 OK\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into()
+            }
             "/tagged.pdf" => {
                 "200 OK\r\nETag: \"b\"\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into()
             }
