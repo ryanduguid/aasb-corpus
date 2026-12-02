@@ -73,7 +73,15 @@ fn day_before(date: &str) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The status and reason for one source. A recorded strong ETag decides when the publisher
+/// The last path segment of `url`, without any query or fragment.
+fn file_name(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The status and reason for one source. An answer reached after a redirect to a path that
+/// no longer ends in the source URL's file name (case-sensitive) is `unchecked`: the final
+/// URL's headers describe some other page. A recorded strong ETag decides when the publisher
 /// sends a strong one; otherwise a `Last-Modified` after the retrieval date ends in
 /// Australian Eastern Daylight Time (from 13:00 UTC that day) marks the source as possibly
 /// stale. One on the retrieval date itself is `unchecked`: the manifest records no time, so
@@ -89,6 +97,10 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String
     }
     if !(200..300).contains(&head.status) {
         return ("unchecked", format!("HTTP {}", head.status));
+    }
+    if file_name(&head.url) != file_name(&source.source_url) {
+        let reason = format!("redirected to {}, which is not this file", head.url);
+        return ("unchecked", reason);
     }
     if let (Some(recorded), Some(current)) = (&source.etag, &head.etag)
         && !recorded.starts_with("W/")
@@ -296,7 +308,13 @@ mod tests {
         match path {
             "/old.pdf" => "200 OK\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into(),
             "/new.pdf" => "200 OK\r\nLast-Modified: Thu, 15 Oct 2026 13:00:01 GMT".into(),
-            "/moved.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/old.pdf"),
+            "/moved.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/folder/moved.pdf"),
+            "/elsewhere.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/home"),
+            "/case.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/CASE.pdf"),
+            "/query.pdf" => format!("301 Moved Permanently\r\nLocation: {base}/query.pdf?v=2#top"),
+            "/folder/moved.pdf" | "/home" | "/CASE.pdf" | "/query.pdf?v=2" => {
+                "200 OK\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into()
+            }
             "/tagged.pdf" => {
                 "200 OK\r\nETag: \"b\"\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into()
             }
@@ -396,7 +414,10 @@ mod tests {
             json!([{"standard":"AASB 101","version_label":"Fabricated"}])
         );
         assert_eq!(sources[1]["versions"], json!([]));
-        assert_eq!(sources[2]["final_url"], json!(urls[0]));
+        assert_eq!(
+            sources[2]["final_url"],
+            json!(format!("{base}/folder/moved.pdf"))
+        );
         assert!(sources[0].get("final_url").is_none());
         assert_eq!(sources[3]["etag"], "\"b\"");
         assert_eq!(result["may_be_stale"], 3);
@@ -427,6 +448,47 @@ mod tests {
         );
         assert_eq!(result["sources"][1]["reason"], "ETag unchanged");
         assert_eq!(exit_code(&result), 0);
+    }
+
+    #[test]
+    fn a_redirect_to_another_file_name_is_unchecked_but_a_kept_name_is_judged() {
+        let (base, _) = serve(publisher);
+        let urls: Vec<String> = ["elsewhere", "case", "query"]
+            .iter()
+            .map(|name| format!("{base}/{name}.pdf"))
+            .collect();
+        let files: Vec<(&str, Option<&str>)> = urls.iter().map(|u| (u.as_str(), None)).collect();
+        let root = snapshot(&files, Some("2026-10-15"));
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
+        let sources = result["sources"].as_array().unwrap();
+        assert_eq!(
+            sources[0]["reason"],
+            json!(format!("redirected to {base}/home, which is not this file"))
+        );
+        assert_eq!(sources[1]["status"], "unchecked", "{result}");
+        assert_eq!(sources[2]["reason"], "not modified since 2026-10-15");
+        let [elsewhere, case] = [0, 1].map(|i| sources[i]["status"].clone());
+        assert_eq!([elsewhere, case], ["unchecked", "unchecked"]);
+        assert_eq!(result["unchecked"], 2);
+        assert_eq!(exit_code(&result), 3);
+    }
+
+    #[test]
+    fn judge_ignores_query_and_fragment_and_a_scheme_or_folder_change() {
+        let source = Source {
+            source_url: "http://a.test/x/f.pdf?v=1".into(),
+            ..bare_source()
+        };
+        let at = |url: &str| {
+            let head = Head {
+                url: url.into(),
+                ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+            };
+            judge(&source, "2026-10-15", &head).0
+        };
+        assert_eq!(at("https://a.test/y/f.pdf#p=2"), "current");
+        assert_eq!(at("https://a.test/"), "unchecked");
+        assert_eq!(at("https://a.test/x/F.pdf"), "unchecked");
     }
 
     fn bare_source() -> Source {
