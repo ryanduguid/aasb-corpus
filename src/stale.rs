@@ -408,7 +408,10 @@ mod tests {
             json!([{"standard":"AASB 101","version_label":"Fabricated"}])
         );
         assert_eq!(sources[1]["versions"], json!([]));
-        assert_eq!(sources[2]["final_url"], json!(format!("{base}/folder/moved.pdf")));
+        assert_eq!(
+            sources[2]["final_url"],
+            json!(format!("{base}/folder/moved.pdf"))
+        );
         assert!(sources[0].get("final_url").is_none());
         assert_eq!(sources[3]["etag"], "\"b\"");
         assert_eq!(result["may_be_stale"], 3);
