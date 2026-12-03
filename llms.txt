@@ -1,0 +1,37 @@
+# aasb-corpus - offline search of AASB standards
+
+> A Rust command line tool and local MCP server that indexes AASB PDFs you have obtained yourself and searches them offline. Results keep the source PDF hash, physical PDF page number, original URL and catalogue version metadata. It is a finding aid: choosing the applicable reporting framework or version stays a separate review.
+
+Latest release: `v0.1.1`
+Audience: Australian accountants, auditors and tool builders who need citable page and paragraph references into AASB standards.
+
+- Repository: https://github.com/ryanduguid/aasb-corpus
+- Install: `cargo install --git https://github.com/ryanduguid/aasb-corpus --locked aasb-corpus` (needs Rust 1.99 or later). Then run `aasb-corpus mcp /path/to/snapshot` from an MCP client.
+
+## What it does
+
+- Builds a snapshot from local AASB PDFs, then indexes it in SQLite FTS5 with whole-page records and a paragraph table.
+- Commands: build, stats, catalogue, search, paragraph, page, verify-quote, verify, checklist, gap-check, mcp and stale.
+- Serves 8 read-only MCP tools over stdio; `build` and `verify` stay command line only.
+- Checks quotations against the indexed page text and reports whether a snapshot's sources may be behind the publisher (`stale`).
+
+## What it does not do
+
+- It holds and publishes no AASB document, extraction or index. You supply the PDFs and build the snapshot locally.
+- The Apache-2.0 licence covers the code only; it does not license the source standards. Source documents keep their own copyright notices and rights.
+- It does not determine which standard or version applies, and it does not compile amendments into another version.
+- No command uploads documents or calls a model provider. Only `stale` makes network requests.
+
+## Docs
+
+- [README](https://github.com/ryanduguid/aasb-corpus/blob/main/README.md): install, snapshot, search, quotation checks, the MCP tools and the checks the repository runs.
+- [Release notes](https://github.com/ryanduguid/aasb-corpus/blob/main/RELEASE_NOTES.md): the changelog, newest first.
+- [Releases](https://github.com/ryanduguid/aasb-corpus/releases): executables for Linux, macOS and Windows.
+
+## Reuse
+
+- [Licence](https://github.com/ryanduguid/aasb-corpus/blob/main/LICENSE) and [NOTICE](https://github.com/ryanduguid/aasb-corpus/blob/main/NOTICE): Apache-2.0 for the code. Retain LICENSE and NOTICE when redistributing it or a derivative.
+
+## Optional
+
+- [Author's site](https://duguid.com.au/): Ryan Duguid's website.
