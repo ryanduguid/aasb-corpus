@@ -69,28 +69,27 @@ fn tools() -> Value {
 
 /// The page, stats and AASB S2 tools, which take only a document hash or nothing.
 fn more_tools(document: &Value) -> Vec<Value> {
-    let tools = json!([
-        {"name": "read_aasb_page",
+    vec![
+        json!({"name": "read_aasb_page",
          "description": "Return the indexed text of one physical page of a captured PDF, with its provenance and review flag.",
          "inputSchema": {"type": "object", "properties": {"document_sha256": document, "page": {"type": "integer", "minimum": 1}},
                          "required": ["document_sha256", "page"], "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}},
-        {"name": "get_aasb_stats",
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+        json!({"name": "get_aasb_stats",
          "description": "Count the snapshot's documents, pages, paragraphs and pages needing review.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}},
-        {"name": "list_aasb_s2_requirements",
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+        json!({"name": "list_aasb_s2_requirements",
          "description": "List the disclosure requirements of one AASB S2 PDF from its stored paragraphs, with the gap analysis shape to fill in.",
          "inputSchema": {"type": "object", "properties": {"document_sha256": document},
                          "required": ["document_sha256"], "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}},
-        {"name": "check_aasb_gap_analysis",
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+        json!({"name": "check_aasb_gap_analysis",
          "description": "Check that a filled-in gap analysis answers every AASB S2 requirement in the agreed shape; it does not check that a quote is in the report.",
          "inputSchema": {"type": "object", "properties": {"document_sha256": document, "result": {"type": "object", "description": "The gap analysis, shaped as list_aasb_s2_requirements' result_schema"}},
                          "required": ["document_sha256", "result"], "additionalProperties": false},
-         "annotations": {"readOnlyHint": true, "openWorldHint": false}}
-    ]);
-    tools.as_array().cloned().unwrap_or_default()
+         "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
+    ]
 }
 
 /// The tool's arguments, refusing any it does not declare and any of the wrong type.

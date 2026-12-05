@@ -1489,8 +1489,8 @@ fn run() -> Result<Value> {
     if arguments[0] == "build" && arguments.len() == 2 {
         return build(root);
     }
-    if arguments[0] == "stale" && arguments.len() == 2 {
-        return stale::check(root, stale::TIMEOUT, stale::DEADLINE);
+    if arguments[0] == "stale" {
+        return stale::command(root, &arguments[2..]);
     }
     let connection = open(root)?;
     match arguments[0].as_str() {

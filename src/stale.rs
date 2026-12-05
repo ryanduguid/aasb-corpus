@@ -79,6 +79,18 @@ fn file_name(url: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Why a 404 or 410 answer may mean a stale source, naming the path a redirect reached when
+/// it is not the source's.
+fn removed(source: &Source, head: &Head) -> String {
+    let status = head.status;
+    if file_name(&head.url) == file_name(&source.source_url) {
+        format!("the publisher no longer serves this URL (HTTP {status})")
+    } else {
+        let url = &head.url;
+        format!("redirected to {url}, which the publisher no longer serves (HTTP {status})")
+    }
+}
+
 /// The status and reason for one source. An answer reached after a redirect to a path that
 /// no longer ends in the source URL's file name (case-sensitive) is `unchecked`: the final
 /// URL's headers describe some other page. A recorded strong ETag decides when the publisher
@@ -86,14 +98,11 @@ fn file_name(url: &str) -> &str {
 /// Australian Eastern Daylight Time (from 13:00 UTC that day) marks the source as possibly
 /// stale. One on the retrieval date itself is `unchecked`: the manifest records no time, so
 /// whether the change came before or after the download is not known. A weak ETag (`W/`)
-/// can match changed bytes, so it never decides.
+/// can match changed bytes, so it never decides. A 404 or 410 means the source URL no
+/// longer leads to the file, even when it is reached after a redirect, so it may be stale.
 fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String) {
     if matches!(head.status, 404 | 410) {
-        let reason = format!(
-            "the publisher no longer serves this URL (HTTP {})",
-            head.status
-        );
-        return ("may_be_stale", reason);
+        return ("may_be_stale", removed(source, head));
     }
     if !(200..300).contains(&head.status) {
         return ("unchecked", format!("HTTP {}", head.status));
@@ -207,6 +216,14 @@ fn agent() -> ureq::Agent {
         .tls_config(tls)
         .build()
         .into()
+}
+
+/// `stale SNAPSHOT`, which takes no further arguments.
+pub(crate) fn command(root: &Path, extra: &[String]) -> Result<Value> {
+    if !extra.is_empty() {
+        return Err("usage: aasb-corpus stale SNAPSHOT".into());
+    }
+    check(root, TIMEOUT, DEADLINE)
 }
 
 /// Checks every source URL in the snapshot's manifest, `WORKERS` at a time, each within
@@ -548,6 +565,18 @@ mod tests {
         assert_eq!(
             judge(&source, "2026-10-15", &head("x", 410)).0,
             "may_be_stale"
+        );
+        let moved = Head {
+            url: "https://a.test/home".into(),
+            ..head("x", 404)
+        };
+        assert_eq!(
+            judge(&source, "2026-10-15", &moved),
+            (
+                "may_be_stale",
+                "redirected to https://a.test/home, which the publisher no longer serves (HTTP 404)"
+                    .into()
+            )
         );
         let silent = Head {
             last_modified: None,

@@ -1303,6 +1303,10 @@ fn the_command_line_refuses_missing_and_unknown_commands() {
         failure(&["nonsense", root]).trim(),
         "invalid command or arguments"
     );
+    assert_eq!(
+        failure(&["stale", root, "extra"]).trim(),
+        "usage: aasb-corpus stale SNAPSHOT"
+    );
     let new = hash(&source("new"));
     let checked = fixture.call("verify-quote", &[&new, "Fabricated cobalt"]);
     assert!(checked["grade"].is_string(), "{checked}");
