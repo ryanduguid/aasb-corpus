@@ -50,7 +50,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
-          tool: cargo-llvm-cov@0.9.1,cargo-audit@0.22.2,cargo-deny@0.22.0
+          tool: cargo-llvm-cov@0.9.1,cargo-audit@0.23.0,cargo-deny@0.22.0
           fallback: none
 
       - name: Install coverage tool (Windows)
