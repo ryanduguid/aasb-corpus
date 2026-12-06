@@ -10,7 +10,23 @@ import sys
 
 import pypdf
 
-from extract import check_pages, digest, safe_file
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def safe_file(name):
+    if (not isinstance(name, str) or not name or name in (".", "..") or ":" in name
+            or Path(name).name != name or "/" in name or "\\" in name):
+        raise ValueError("Manifest filename must be a single filename")
+    return name
+
+
+def check_pages(pages, expected):
+    # Adapted completeness invariant from fadden/extract.py::check_chunks_complete.
+    if [page["page"] for page in pages] != list(range(1, expected + 1)):
+        raise ValueError("Extraction omitted, repeated or reordered a PDF page")
 
 
 def read(root):
