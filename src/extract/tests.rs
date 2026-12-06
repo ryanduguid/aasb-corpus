@@ -37,12 +37,15 @@ struct Fake {
     ocr: Vec<(u32, &'static str)>,
     /// Runs inside the native read, to change files mid-extraction.
     during: fn(&Path),
+    /// The page lists OCR was asked for, one per call.
+    requested: std::cell::RefCell<Vec<Vec<u32>>>,
 }
 fn fake(pages: &[(&'static str, bool)], ocr: &[(u32, &'static str)]) -> Fake {
     Fake {
         pages: pages.to_vec(),
         ocr: ocr.to_vec(),
         during: |_| {},
+        requested: std::cell::RefCell::default(),
     }
 }
 impl Reader for Fake {
@@ -60,10 +63,12 @@ impl Reader for Fake {
             })
             .collect())
     }
-    fn ocr(&self, _: &Path, _: &[u32]) -> Result<Vec<(u32, String)>> {
+    fn ocr(&self, _: &Path, pages: &[u32]) -> Result<Vec<(u32, String)>> {
+        self.requested.borrow_mut().push(pages.to_vec());
         Ok(self
             .ocr
             .iter()
+            .filter(|(page, _)| pages.contains(page))
             .map(|(page, text)| (*page, (*text).into()))
             .collect())
     }
@@ -93,20 +98,21 @@ fn every_printed_page_must_be_present_once_in_order() {
 }
 
 #[test]
-fn manifest_paths_cannot_select_another_folder() {
-    for value in [
-        "",
-        ".",
-        "..",
-        "C:foo",
-        "../other.pdf",
-        "a/b.pdf",
-        "a\\b.pdf",
+fn native_libraries_load_only_from_absolute_paths_that_exist() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for path in [
+        None,
+        Some("Cargo.toml".into()),
+        Some(here.join("missing.so")),
     ] {
-        assert!(safe_file(Some(value)).is_err(), "{value}");
+        let error = library("ORT_DYLIB_PATH", path.clone()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ORT_DYLIB_PATH must be the absolute path of an existing library",
+            "{path:?}"
+        );
     }
-    assert!(safe_file(None).is_err());
-    assert_eq!(safe_file(Some("001-source.pdf")).unwrap(), "001-source.pdf");
+    assert!(library("PDFIUM_LIB_PATH", Some(here.join("Cargo.toml"))).is_ok());
 }
 
 #[test]
@@ -128,13 +134,15 @@ fn native_and_ocr_pages_are_written_as_the_python_extractor_wrote_them() {
     let root = snapshot(&[("a.pdf", same, json!(3)), ("b.pdf", same, json!(3))]);
     let reader = fake(
         &[("one \"q\"\n\u{1}\u{e9}", false), ("", true), (" ", false)],
-        &[(2, "two read by OCR"), (9, "unrequested")],
+        &[(2, "two read by OCR")],
     );
     let summary = command(&root.0, &reader).unwrap();
     assert_eq!(
         summary,
         json!({"documents": 1, "pages": 3, "review_pages": 2})
     );
+    // Only the flagged page, once: the duplicate copy is not read again.
+    assert_eq!(*reader.requested.borrow(), [[2]]);
     let sha = hash(same);
     let folder = root.0.join("extracted").join(&sha);
     let pages = read(&folder.join("pages.jsonl"));
@@ -199,8 +207,9 @@ fn a_failed_document_keeps_the_partial_extraction_and_promotes_nothing() {
     let missing = |root: &Path| fs::remove_file(root.join("source/a.pdf")).unwrap();
     fails(missing, &one, 1, "(os error 2)");
     fails(|_| {}, &one, 2, "omitted, repeated or reordered");
-    let skipped = fake(&[("one", true), ("two", false)], &[]);
+    let skipped = fake(&[("one", true), ("two", false)], &[(2, "not requested")]);
     fails(|_| {}, &skipped, 2, "OCR omitted a requested page");
+    assert_eq!(*skipped.requested.borrow(), [[1]]);
     let mut changes = fake(&[("one", false)], &[]);
     changes.during = |path| fs::write(path, b"Changed while reading").unwrap();
     fails(|_| {}, &changes, 1, "Source changed during extraction");
@@ -243,7 +252,7 @@ fn invalid_page_counts_unsafe_names_and_manifest_changes_are_refused() {
     let error = command(&root.0, &fake(&[("one", false)], &[])).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "Manifest filename must be a single filename"
+        "source filename must be a single relative filename"
     );
     assert!(!root.0.join("extracted.partial/manifest.json").exists());
 
@@ -317,7 +326,7 @@ fn the_adapter_reads_native_text_and_ocrs_an_image_only_page() {
         ("native.pdf", &native, json!(1)),
         ("scan.pdf", &scan, json!(1)),
     ]);
-    command(&root.0, &PdfInspector).unwrap();
+    command(&root.0, &PdfInspector::from_env().unwrap()).unwrap();
     let pages = |name: &[u8]| -> Page {
         let folder = root.0.join("extracted").join(hash(name));
         serde_json::from_str(&read(&folder.join("pages.jsonl"))).unwrap()

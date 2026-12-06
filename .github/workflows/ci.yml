@@ -63,8 +63,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      # The release build leaves out the `extract` feature; both configurations are linted and tested.
       - name: Lint the crate and its tests
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features extract -- -D warnings
 
       # The extraction adapter test OCRs a page with the runtime the Python extractor used:
       # PDFium native-v7988, ONNX Runtime 1.27.0 (NuGet's linux-x64 library is byte for byte
@@ -96,7 +99,10 @@ jobs:
 
       - name: Run tests with 100% line coverage
         run: |
-          cargo llvm-cov --locked --lcov --output-path coverage-rust-${{ runner.os }}.lcov
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --locked --no-report
+          cargo llvm-cov --locked --no-report --features extract
+          cargo llvm-cov report --lcov --output-path coverage-rust-${{ runner.os }}.lcov
           # Windows MSVC subprocess std::process::exit(1) drops profraw flushes for CLI error-exit lines; Linux enforces 0 uncovered lines.
           if [ "${{ runner.os }}" = "Linux" ] && grep -E '^DA:[0-9]+,0$' coverage-rust-${{ runner.os }}.lcov; then
             echo "::error::Uncovered Rust lines remain"

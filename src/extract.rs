@@ -1,6 +1,6 @@
 //! `extract SNAPSHOT`: reads each source PDF once with pdf-inspector, runs offline OCR only
 //! on the pages it flags, and stages `extracted.partial/` before renaming it to `extracted/`.
-use super::{Result, file_hash, hash};
+use super::{Document, Result, file_hash, filename, hash};
 use aasb_corpus::Page;
 use pdf_inspector::vision::{ModelDownloadPolicy, OcrPdfOptions, process_pdf_with_ocr};
 use serde::Serialize;
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The pdf-inspector release `Cargo.lock` holds; a test keeps the two equal.
 const EXTRACTOR_VERSION: &str = "1.26.0";
@@ -28,6 +28,24 @@ pub(crate) trait Reader {
 }
 
 pub(crate) struct PdfInspector;
+
+impl PdfInspector {
+    /// Refuses to start unless both native libraries are named by absolute path, so neither
+    /// loads from the working directory or the loader's search path.
+    pub(crate) fn from_env() -> Result<Self> {
+        for name in ["PDFIUM_LIB_PATH", "ORT_DYLIB_PATH"] {
+            library(name, std::env::var_os(name).map(PathBuf::from))?;
+        }
+        Ok(Self)
+    }
+}
+
+fn library(name: &str, path: Option<PathBuf>) -> Result<()> {
+    match path {
+        Some(path) if path.is_absolute() && path.exists() => Ok(()),
+        _ => Err(format!("{name} must be the absolute path of an existing library").into()),
+    }
+}
 
 impl Reader for PdfInspector {
     fn native(&self, path: &Path) -> Result<Vec<Native>> {
@@ -60,12 +78,6 @@ impl Reader for PdfInspector {
 }
 
 #[derive(Serialize)]
-struct Document {
-    sha256: String,
-    page_count: usize,
-    pages_sha256: String,
-}
-#[derive(Serialize)]
 struct Review {
     sha256: String,
     page: u32,
@@ -96,16 +108,6 @@ impl serde_json::ser::Formatter for Spaced {
     }
     fn begin_object_value<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
         out.write_all(b": ")
-    }
-}
-
-/// A manifest filename that names one file inside `source/`.
-fn safe_file(name: Option<&str>) -> Result<&str> {
-    match name {
-        Some(name) if !matches!(name, "" | "." | "..") && !name.contains([':', '/', '\\']) => {
-            Ok(name)
-        }
-        _ => Err("Manifest filename must be a single filename".into()),
     }
 }
 
@@ -223,7 +225,7 @@ fn document(
         .collect();
     let row = Document {
         sha256: sha,
-        page_count: pages.len(),
+        page_count: u32::try_from(pages.len())?,
         pages_sha256,
     };
     Ok(Some((row, review, ocr_pages)))
@@ -271,7 +273,7 @@ pub(crate) fn command(root: &Path, reader: &impl Reader) -> Result<Value> {
     let mut review_pages = Vec::new();
     let mut failures = Vec::new();
     for entry in files {
-        let name = safe_file(entry["filename"].as_str())?;
+        let name = filename(entry["filename"].as_str().unwrap_or_default())?;
         match document(reader, &source.join(name), entry, &stage, &done) {
             Ok(Some((row, review, ocr_pages))) => {
                 done.insert(row.sha256.clone());
@@ -323,7 +325,7 @@ fn finish(stage: &Path, finished: &Path, receipt: &Receipt) -> Result<Value> {
     }
     fs::rename(stage, finished)?;
     Ok(json!({"documents": receipt.documents.len(),
-        "pages": receipt.documents.iter().map(|row| row.page_count).sum::<usize>(),
+        "pages": receipt.documents.iter().map(|row| u64::from(row.page_count)).sum::<u64>(),
         "review_pages": receipt.review_pages.len()}))
 }
 

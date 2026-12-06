@@ -19,7 +19,7 @@
 
 Extract local AASB PDFs into page records and search them through a Rust CLI and SQLite FTS5 index. Results retain the source PDF hash, physical PDF page number, original URL and catalogue version metadata. The corpus is a finding aid; selecting an applicable reporting framework or version remains a separate review.
 
-`extract` reads the PDFs with the pdf-inspector crate and runs its offline OCR only on the pages it flags. `tools/second_reader.py` reads the same PDFs with pypdf, a Python parser independent of pdf-inspector, to confirm paragraph lookups. Extraction, indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
+`extract` reads the PDFs with the pdf-inspector crate and runs its offline OCR only on the pages it flags. It is a maintainer step: the released binaries and a default build leave it out (see [Rebuild a new snapshot](#rebuild-a-new-snapshot)). `tools/second_reader.py` reads the same PDFs with pypdf, a Python parser independent of pdf-inspector, to confirm paragraph lookups. Extraction, indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
 
 ## Install and connect an MCP client
 
@@ -186,7 +186,9 @@ The command exits 2 when any source may be stale, 3 when none may be but some ar
 
 ## Rebuild a new snapshot
 
-Copy the authorised PDFs, download manifest and catalogue into a new snapshot with the same layout, then run extraction, the second reader (from a Python environment with pypdf) and the build. Extraction refuses an existing output directory. A page that needs OCR loads PDFium and ONNX Runtime from `PDFIUM_LIB_PATH` and `ORT_DYLIB_PATH` and the PP-OCRv6 Small models from pdf-inspector's model cache (`PDF_INSPECTOR_MODEL_CACHE`); extraction never downloads a model. The CI step 'Fetch the OCR runtime by digest' lists the pinned versions and SHA-256 digests:
+Copy the authorised PDFs, download manifest and catalogue into a new snapshot with the same layout, then run extraction, the second reader (from a Python environment with pypdf) and the build. Extraction refuses an existing output directory.
+
+Extraction is a maintainer step and is not in the released binaries. Build it with `cargo build --locked --release --features extract` on Windows, macOS or glibc Linux; a static musl build cannot load the native libraries. It needs the pinned PDFium and ONNX Runtime libraries, named by absolute path in `PDFIUM_LIB_PATH` and `ORT_DYLIB_PATH`; it refuses to start when either is unset, relative or missing, so neither loads from the working directory. The PP-OCRv6 Small models come from pdf-inspector's model cache (`PDF_INSPECTOR_MODEL_CACHE`); extraction never downloads a model. The CI step 'Fetch the OCR runtime by digest' lists the pinned versions and SHA-256 digests:
 
 ```powershell
 & .\target\release\aasb-corpus.exe extract '<new-snapshot>'

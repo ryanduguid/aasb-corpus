@@ -12,6 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 mod checklist;
 use checklist::gap_check;
 mod derived;
+#[cfg(feature = "extract")]
 mod extract;
 mod mcp;
 mod paragraphs;
@@ -39,7 +40,7 @@ struct Extraction {
     documents: Vec<Document>,
     failures: Vec<Value>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Document {
     sha256: String,
     page_count: u32,
@@ -1478,6 +1479,18 @@ fn verify(root: &Path, connection: &Connection) -> Result<Value> {
     )
 }
 
+#[cfg(feature = "extract")]
+fn extract_command(root: &Path) -> Result<Value> {
+    extract::command(root, &extract::PdfInspector::from_env()?)
+}
+#[cfg(not(feature = "extract"))]
+fn extract_command(_: &Path) -> Result<Value> {
+    Err(
+        "extract is not in this build; build with `cargo build --release --features extract`"
+            .into(),
+    )
+}
+
 fn run() -> Result<Value> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.len() < 2 {
@@ -1488,7 +1501,7 @@ fn run() -> Result<Value> {
     }
     let root = Path::new(&arguments[1]);
     match (arguments[0].as_str(), arguments.len()) {
-        ("extract", 2) => return extract::command(root, &extract::PdfInspector),
+        ("extract", 2) => return extract_command(root),
         ("build", 2) => return build(root),
         ("stale", _) => return stale::command(root, &arguments[2..]),
         _ => {}
@@ -1884,7 +1897,7 @@ mod tests {
     }
     #[test]
     fn source_names_cannot_escape_the_snapshot() {
-        for name in ["", "..", "../a.pdf", "a/b.pdf", "a\\b.pdf", "C:foo"] {
+        for name in ["", ".", "..", "../a.pdf", "a/b.pdf", "a\\b.pdf", "C:foo"] {
             assert!(filename(name).is_err());
         }
         assert_eq!(filename("001-source.pdf").unwrap(), "001-source.pdf");

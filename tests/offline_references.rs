@@ -1293,6 +1293,47 @@ fn the_version_flag_prints_the_package_version() {
     );
 }
 
+/// Runs `extract` on `root` with each native library setting set to its value or unset.
+fn extract_failure(root: &Path, pdfium: Option<&str>, ort: Option<&str>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aasb-corpus"));
+    command.arg("extract").arg(root);
+    for (name, value) in [("PDFIUM_LIB_PATH", pdfium), ("ORT_DYLIB_PATH", ort)] {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "{pdfium:?} {ort:?}");
+    String::from_utf8(output.stderr).unwrap().trim().into()
+}
+
+#[test]
+fn extract_needs_its_feature_and_absolute_library_paths() {
+    let fixture = Fixture::new();
+    let library = Some(env!("CARGO_BIN_EXE_aasb-corpus"));
+    if cfg!(feature = "extract") {
+        // Each refusal comes before the snapshot is read, whose extracted/ already exists.
+        assert_eq!(
+            extract_failure(&fixture.0, None, library),
+            "PDFIUM_LIB_PATH must be the absolute path of an existing library"
+        );
+        assert_eq!(
+            extract_failure(&fixture.0, library, Some("libonnxruntime.so")),
+            "ORT_DYLIB_PATH must be the absolute path of an existing library"
+        );
+        assert_eq!(
+            extract_failure(&fixture.0, library, library),
+            "Extraction destination already exists; choose a new snapshot"
+        );
+    } else {
+        assert_eq!(
+            extract_failure(&fixture.0, library, library),
+            "extract is not in this build; build with `cargo build --release --features extract`"
+        );
+    }
+}
+
 #[test]
 fn the_command_line_refuses_missing_and_unknown_commands() {
     let fixture = Fixture::new();
@@ -1306,10 +1347,6 @@ fn the_command_line_refuses_missing_and_unknown_commands() {
     assert_eq!(
         failure(&["stale", root, "extra"]).trim(),
         "usage: aasb-corpus stale SNAPSHOT"
-    );
-    assert_eq!(
-        failure(&["extract", root]).trim(),
-        "Extraction destination already exists; choose a new snapshot"
     );
     let new = hash(&source("new"));
     let checked = fixture.call("verify-quote", &[&new, "Fabricated cobalt"]);

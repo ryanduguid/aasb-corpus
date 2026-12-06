@@ -16,7 +16,7 @@ and `catalogue.json` with standard `AASB 116`, the compilation label and the exa
 same URL as `download_url`. Use the installed project reader prerequisites:
 
 ```sh
-cargo run -- extract /new/snapshot
+cargo run --features extract -- extract /new/snapshot
 python tools/second_reader.py /new/snapshot
 cargo run -- build /new/snapshot
 AASB_PUBLIC_SNAPSHOT=/new/snapshot cargo test --test public_references -- --ignored --nocapture
