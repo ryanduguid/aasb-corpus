@@ -12,6 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 mod checklist;
 use checklist::gap_check;
 mod derived;
+mod extract;
 mod mcp;
 mod paragraphs;
 mod stale;
@@ -1481,16 +1482,16 @@ fn run() -> Result<Value> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.len() < 2 {
         return Err(
-            "usage: aasb-corpus <build|stats|catalogue|search|paragraph|page|verify-quote|verify|checklist|gap-check|mcp|stale> SNAPSHOT [arguments]"
+            "usage: aasb-corpus <extract|build|stats|catalogue|search|paragraph|page|verify-quote|verify|checklist|gap-check|mcp|stale> SNAPSHOT [arguments]"
                 .into(),
         );
     }
     let root = Path::new(&arguments[1]);
-    if arguments[0] == "build" && arguments.len() == 2 {
-        return build(root);
-    }
-    if arguments[0] == "stale" {
-        return stale::command(root, &arguments[2..]);
+    match (arguments[0].as_str(), arguments.len()) {
+        ("extract", 2) => return extract::command(root, &extract::PdfInspector),
+        ("build", 2) => return build(root),
+        ("stale", _) => return stale::command(root, &arguments[2..]),
+        _ => {}
     }
     let connection = open(root)?;
     match arguments[0].as_str() {

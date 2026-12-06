@@ -19,7 +19,7 @@
 
 Extract local AASB PDFs into page records and search them through a Rust CLI and SQLite FTS5 index. Results retain the source PDF hash, physical PDF page number, original URL and catalogue version metadata. The corpus is a finding aid; selecting an applicable reporting framework or version remains a separate review.
 
-The installed pdf-inspector exposes its extraction and offline OCR through Python, so `tools/extract.py` is the native extraction bridge. `tools/second_reader.py` reads the same PDFs with pypdf, already installed in that environment, to confirm paragraph lookups without a new dependency. Indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
+`extract` reads the PDFs with the pdf-inspector crate and runs its offline OCR only on the pages it flags. `tools/second_reader.py` reads the same PDFs with pypdf, a Python parser independent of pdf-inspector, to confirm paragraph lookups. Extraction, indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
 
 ## Install and connect an MCP client
 
@@ -108,7 +108,7 @@ The result retains document metadata and candidate fragments with physical PDF p
 - `needs_review` identifies uncertain endings, headings that interrupt unanchored content, page gaps, tables or OCR/review flags.
 - `not_found` means no supported extracted line anchor was found. It does not establish that the PDF lacks the paragraph.
 
-The second reader is pypdf, a PDF parser independent of pdf-inspector that is installed in the same environment. `tools/second_reader.py` stores its text for every page in `second-reader/`, with per-document digests. Before reporting `found`, lookup checks that each fragment's words appear contiguously in pypdf's text of the same physical page, starting and ending on pypdf word boundaries. Punctuation, markup and spacing are ignored and case is kept. pypdf may split one word into adjacent pieces, as it does at some kerning gaps, but no pypdf word may be skipped, matched in part or joined across fragment words. A mismatch, or a fragment without words, reports `needs_review` with a review reason. Lookup first rehashes every source file recorded for the PDF and confirms nothing if any is missing or changed. `second_reader` records `confirmed`, `mismatch` (with `unconfirmed_pages`), `unavailable`, `source_changed` (with one entry in `reasons` per missing, unreadable or replaced file) or `not_checked`, plus the reader and its version.
+The second reader is pypdf, a Python PDF parser independent of pdf-inspector. `tools/second_reader.py` stores its text for every page in `second-reader/`, with per-document digests. Before reporting `found`, lookup checks that each fragment's words appear contiguously in pypdf's text of the same physical page, starting and ending on pypdf word boundaries. Punctuation, markup and spacing are ignored and case is kept. pypdf may split one word into adjacent pieces, as it does at some kerning gaps, but no pypdf word may be skipped, matched in part or joined across fragment words. A mismatch, or a fragment without words, reports `needs_review` with a review reason. Lookup first rehashes every source file recorded for the PDF and confirms nothing if any is missing or changed. `second_reader` records `confirmed`, `mismatch` (with `unconfirmed_pages`), `unavailable`, `source_changed` (with one entry in `reasons` per missing, unreadable or replaced file) or `not_checked`, plus the reader and its version.
 
 Once `second-reader/` exists, its manifest must have the supported schema and reader, the digest of the current source manifest, and exactly one document or recorded failure for each source PDF; each reading must match its digest and cover every page. Anything else, including a missing manifest, is an error rather than `found_unconfirmed`. So is a found result without fragment text or physical pages.
 
@@ -186,15 +186,15 @@ The command exits 2 when any source may be stale, 3 when none may be but some ar
 
 ## Rebuild a new snapshot
 
-Copy the authorised PDFs, download manifest and catalogue into a new snapshot with the same layout, then run extraction and the second reader from the `pdf-inspector` Python environment before building with Cargo. Extraction refuses an existing output directory:
+Copy the authorised PDFs, download manifest and catalogue into a new snapshot with the same layout, then run extraction, the second reader (from a Python environment with pypdf) and the build. Extraction refuses an existing output directory. A page that needs OCR loads PDFium and ONNX Runtime from `PDFIUM_LIB_PATH` and `ORT_DYLIB_PATH` and the PP-OCRv6 Small models from pdf-inspector's model cache (`PDF_INSPECTOR_MODEL_CACHE`); extraction never downloads a model. The CI step 'Fetch the OCR runtime by digest' lists the pinned versions and SHA-256 digests:
 
 ```powershell
-python -X utf8 tools/extract.py '<new-snapshot>'
+& .\target\release\aasb-corpus.exe extract '<new-snapshot>'
 python -X utf8 tools/second_reader.py '<new-snapshot>'
 & .\target\release\aasb-corpus.exe build '<new-snapshot>'
 ```
 
-The extractor verifies source hashes, checks every page index, uses offline OCR only where pdf-inspector requests it and retains review flags. It stages extraction before renaming the completed folder. Indexing checks input hashes and complete document/page coverage, builds and checks FTS5 in one transaction, then promotes a new index. Failed stages are retained for inspection and never replace a completed snapshot.
+The extractor verifies each source hash before and after reading it, checks every page index, uses offline OCR only where pdf-inspector requests it and retains review flags. It stages extraction in `extracted.partial/` and renames it only when every document succeeded; a failed document is listed under `failures` in the staged manifest. Indexing checks input hashes and complete document/page coverage, builds and checks FTS5 in one transaction, then promotes a new index. Failed stages are retained for inspection and never replace a completed snapshot.
 
 `tools/second_reader.py` stages its output and adds `second-reader/` to a snapshot; it refuses an existing output folder. Run it before `build`: the build places labels from it, so adding or changing it afterwards makes `verify` ask for a rebuild. A missing, unreadable or changed source file, a `page_count` in the source manifest that is not a positive integer or differs between entries with one SHA-256, or a source manifest that changes during the run, stops it with nothing promoted. Only a PDF whose verified bytes pypdf cannot read, or reads with a different page count, is listed under `failures` with its hash; its paragraphs report `found_unconfirmed`.
 
@@ -218,7 +218,7 @@ python -X utf8 -m coverage run --branch --source=tools -m unittest discover -s t
 python -X utf8 -m coverage report --fail-under=100 -m
 ```
 
-On Linux, `! grep -E '^DA:[0-9]+,0$' lcov.info` replaces the `Select-String` line. The Python tests replace pdf-inspector with a fabricated module and need only `pypdf` besides `coverage`. `lcov.info` counts a line as unrun when no test reaches it; `cargo llvm-cov`'s own percentage also counts each closure that never runs on an otherwise covered line, so it can read a little under 100%.
+On Linux, `! grep -E '^DA:[0-9]+,0$' lcov.info` replaces the `Select-String` line. The Python tests need only `pypdf` besides `coverage`. On Linux x64 one Rust test runs the real extraction adapter, OCR of a generated image-only page included, so the coverage run there needs the 3 OCR runtime variables set as CI sets them; other platforms skip that test. `lcov.info` counts a line as unrun when no test reaches it; `cargo llvm-cov`'s own percentage also counts each closure that never runs on an otherwise covered line, so it can read a little under 100%.
 
 ### Fuzzing
 

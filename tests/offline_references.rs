@@ -1307,6 +1307,10 @@ fn the_command_line_refuses_missing_and_unknown_commands() {
         failure(&["stale", root, "extra"]).trim(),
         "usage: aasb-corpus stale SNAPSHOT"
     );
+    assert_eq!(
+        failure(&["extract", root]).trim(),
+        "Extraction destination already exists; choose a new snapshot"
+    );
     let new = hash(&source("new"));
     let checked = fixture.call("verify-quote", &[&new, "Fabricated cobalt"]);
     assert!(checked["grade"].is_string(), "{checked}");
