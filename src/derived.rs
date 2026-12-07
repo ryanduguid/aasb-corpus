@@ -51,23 +51,19 @@ fn labels<'a>(words: &[(usize, &'a str)]) -> (Vec<&'a str>, usize) {
             used += 1;
             continue;
         }
-        let mut token_labels = Vec::new();
-        let mut valid = true;
-        for (index, part) in word.split(['–', '-']).enumerate() {
-            if index > 0 && subparagraph(part) {
-                continue;
-            }
-            let base = part.split('(').next().unwrap_or_default();
-            if !crate::paragraphs::valid_label(base) {
-                valid = false;
-                break;
-            }
-            token_labels.push(base);
-        }
-        if !valid {
+        let parts: Vec<&str> = word
+            .split(['–', '-'])
+            .enumerate()
+            .filter(|(index, part)| *index == 0 || !subparagraph(part))
+            .map(|(_, part)| part.split('(').next().unwrap_or_default())
+            .collect();
+        if !parts
+            .iter()
+            .all(|part| crate::paragraphs::valid_label(part))
+        {
             break;
         }
-        labels.extend(token_labels);
+        labels.extend(parts);
         used += 1;
     }
     (labels, used)
@@ -169,7 +165,7 @@ pub(crate) fn reporting_tier(catalogue: &Value, metadata: &[Value]) -> Value {
     }
 }
 
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -221,13 +217,11 @@ struct Periods {
 
 /// Reads the mandatory periods; an early-application sentence is optional and not read.
 fn periods(text: &str) -> Periods {
-    let text = text
-        .split("Early application")
-        .next()
-        .unwrap_or_default()
-        .split("Earlier application")
-        .next()
-        .unwrap_or_default();
+    let text = ["Early application", "Earlier application"]
+        .iter()
+        .fold(text, |text, marker| {
+            text.split(marker).next().unwrap_or_default()
+        });
     // 'but before' bounds whichever clause it follows: period beginnings or period ends.
     let ends_clause = text.find("but before ").is_some_and(|at| {
         text[..at].rfind("end on or after ") > text[..at].rfind("beginning on or after ")
