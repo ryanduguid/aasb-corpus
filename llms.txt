@@ -2,7 +2,7 @@
 
 > A Rust command line tool and local MCP server that indexes AASB PDFs you have obtained yourself and searches them offline. Results keep the source PDF hash, physical PDF page number, original URL and catalogue version metadata. It is a finding aid: choosing the applicable reporting framework or version stays a separate review.
 
-Latest release: `v0.1.1`
+Latest release: `v0.1.2`
 Audience: Australian accountants, auditors and tool builders who need citable page and paragraph references into AASB standards.
 
 - Repository: https://github.com/ryanduguid/aasb-corpus
