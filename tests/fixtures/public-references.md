@@ -16,16 +16,16 @@ and `catalogue.json` with standard `AASB 116`, the compilation label and the exa
 same URL as `download_url`. Use the installed project reader prerequisites:
 
 ```sh
-python tools/extract.py /new/snapshot
+cargo run --features extract -- extract /new/snapshot
 python tools/second_reader.py /new/snapshot
 cargo run -- build /new/snapshot
 AASB_PUBLIC_SNAPSHOT=/new/snapshot cargo test --test public_references -- --ignored --nocapture
 ```
 
-On Windows use the documented pdf-inspector Python environment for both reader
-commands and set `$env:AASB_PUBLIC_SNAPSHOT` before Cargo. The first reader uses
-pdf-inspector; the second deliberately uses the project's independent pypdf
-reader for corroboration. The test reads the supplied built snapshot, verifies
+On Windows use a Python environment with pypdf for the second reader and set
+`$env:AASB_PUBLIC_SNAPSHOT` before Cargo. The first reader uses pdf-inspector;
+the second deliberately uses the project's independent pypdf reader for
+corroboration. The test reads the supplied built snapshot, verifies
 its source bytes, checks all 5 paragraph/page references and requires actual
 second-reader confirmation. Missing, unconfirmed or review-required results fail
 qualification. No network request occurs in the test and no existing index is
