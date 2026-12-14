@@ -8,7 +8,7 @@
 //! a log.
 use super::{
     QueryOptions, Result, catalogue, checklist, context_count, open, page, paragraph, search,
-    stats, verify_quote,
+    snapshot_missing, stats, verify_quote,
 };
 use aasb_corpus::{MAX_LINE, Next, next_line};
 use serde_json::{Map, Value, json};
@@ -249,7 +249,7 @@ fn other_tool(connection: &rusqlite::Connection, name: &str, call: &Value) -> Re
 /// The reply to one request: `Ok(result)` or `Err((code, message))`.
 fn reply(
     root: &Path,
-    connection: &rusqlite::Connection,
+    connection: &mut Option<rusqlite::Connection>,
     method: &str,
     params: &Value,
 ) -> std::result::Result<Value, (i64, String)> {
@@ -277,7 +277,16 @@ fn reply(
                 return Err((-32602, format!("unknown tool: {name}")));
             }
             // A refused or failed call is a tool result, so the model can correct it.
-            Ok(match call_tool(root, connection, name, params) {
+            let outcome = match connection {
+                Some(connection) => call_tool(root, connection, name, params),
+                // An unbuilt snapshot is opened on the first call after it is built and cached;
+                // until then every tool returns the `snapshot_missing` guidance.
+                None => open(root).and_then(|opened| {
+                    let conn = connection.insert(opened);
+                    call_tool(root, conn, name, params)
+                }),
+            };
+            Ok(match outcome {
                 Ok(value) => json!({"content": [{"type": "text", "text": value.to_string()}],
                     "structuredContent": value, "isError": false}),
                 Err(error) => {
@@ -291,7 +300,8 @@ fn reply(
 
 /// Serve requests from stdin until it closes.
 pub fn serve(root: &Path) -> Result<()> {
-    let connection = open(root)?;
+    let ready = snapshot_missing(root).is_none();
+    let mut connection = ready.then(|| open(root)).transpose()?;
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut line = Vec::new();
@@ -326,7 +336,7 @@ pub fn serve(root: &Path) -> Result<()> {
                         if valid_id.is_some() && message.get("jsonrpc") == Some(&json!("2.0")) =>
                     {
                         let params = message.get("params").cloned().unwrap_or(Value::Null);
-                        match reply(root, &connection, method, &params) {
+                        match reply(root, &mut connection, method, &params) {
                             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                             Err((code, text)) => {
                                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})

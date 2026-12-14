@@ -16,10 +16,6 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(180);
 /// Requests in flight at once, few enough to stay polite to the publisher.
 const WORKERS: usize = 4;
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
 /// What the publisher's HEAD response says about one URL.
 struct Head {
     status: u16,
@@ -49,7 +45,10 @@ fn http_date(text: &str) -> Option<String> {
     let [_, day, month, year, time, "GMT"] = text.split_whitespace().collect::<Vec<_>>()[..] else {
         return None;
     };
-    let month = MONTHS.iter().position(|m| *m == month)? + 1;
+    let month = crate::derived::MONTHS
+        .iter()
+        .position(|m| &m[..3] == month)?
+        + 1;
     let clock: Vec<_> = time.split(':').map(|part| digits(part, 2)).collect();
     // Second 60 is only a leap second, inserted at 23:59:60 UTC on a month's last day.
     let valid_clock = match clock[..] {
@@ -482,7 +481,6 @@ mod tests {
             sources[0]["reason"],
             json!(format!("redirected to {base}/home, which is not this file"))
         );
-        assert_eq!(sources[1]["status"], "unchecked", "{result}");
         assert_eq!(sources[2]["reason"], "not modified since 2026-10-15");
         let [elsewhere, case] = [0, 1].map(|i| sources[i]["status"].clone());
         assert_eq!([elsewhere, case], ["unchecked", "unchecked"]);
@@ -591,17 +589,13 @@ mod tests {
     #[test]
     fn a_weak_etag_on_either_side_leaves_the_date_to_decide() {
         // A weak ETag can match changed bytes, so the later date decides.
-        let source = |etag: &str| -> Source {
-            serde_json::from_value(
-                json!({"filename":"a.pdf","source_url":"u","sha256":"0","page_count":1,"etag":etag}),
-            )
-            .unwrap()
+        let source = |etag: &str| Source {
+            etag: Some(etag.into()),
+            ..bare_source()
         };
         let head = |etag: &str| Head {
-            status: 200,
-            last_modified: Some("Fri, 16 Oct 2026 01:00:00 GMT".into()),
             etag: Some(etag.into()),
-            url: "u".into(),
+            ..dated("Fri, 16 Oct 2026 01:00:00 GMT", 200)
         };
         for (recorded, served) in [
             ("W/\"x\"", "W/\"x\""),

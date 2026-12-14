@@ -1,3 +1,13 @@
+# v0.1.2
+
+The `stale` command now refuses extra arguments with its own usage line
+and names the redirected URL when a target responds with HTTP 404 or 410.
+
+This release also adds `llms.txt` with CI verification, updates the
+README banners and simplifies internal parsing helpers. It updates `serde`
+to `1.0.230` (replacing yanked `1.0.229`) and `serde_json` to `1.0.157`
+(fixing `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650` and `RUSTSEC-2026-0659`).
+
 # v0.1.1
 
 The `stale` command now reports a source as `unchecked` when a redirect

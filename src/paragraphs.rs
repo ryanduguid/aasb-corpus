@@ -567,23 +567,7 @@ fn date_start(line: &str) -> bool {
     plain_start(line)
         .split_whitespace()
         .nth(1)
-        .is_some_and(|month| {
-            matches!(
-                month.trim_end_matches([',', '.']),
-                "January"
-                    | "February"
-                    | "March"
-                    | "April"
-                    | "May"
-                    | "June"
-                    | "July"
-                    | "August"
-                    | "September"
-                    | "October"
-                    | "November"
-                    | "December"
-            )
-        })
+        .is_some_and(|month| crate::derived::MONTHS.contains(&month.trim_end_matches([',', '.'])))
 }
 
 fn series_moved_past(current: Option<&str>, label: &str, later: &str) -> bool {
