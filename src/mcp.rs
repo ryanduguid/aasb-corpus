@@ -249,7 +249,7 @@ fn other_tool(connection: &rusqlite::Connection, name: &str, call: &Value) -> Re
 /// The reply to one request: `Ok(result)` or `Err((code, message))`.
 fn reply(
     root: &Path,
-    connection: Option<&rusqlite::Connection>,
+    connection: &mut Option<rusqlite::Connection>,
     method: &str,
     params: &Value,
 ) -> std::result::Result<Value, (i64, String)> {
@@ -279,11 +279,12 @@ fn reply(
             // A refused or failed call is a tool result, so the model can correct it.
             let outcome = match connection {
                 Some(connection) => call_tool(root, connection, name, params),
-                // An unbuilt snapshot is tried again at each call, so building it needs no
-                // restart; until then every tool returns the `snapshot_missing` guidance.
-                None => {
-                    open(root).and_then(|connection| call_tool(root, &connection, name, params))
-                }
+                // An unbuilt snapshot is opened on the first call after it is built and cached;
+                // until then every tool returns the `snapshot_missing` guidance.
+                None => open(root).and_then(|opened| {
+                    let conn = connection.insert(opened);
+                    call_tool(root, conn, name, params)
+                }),
             };
             Ok(match outcome {
                 Ok(value) => json!({"content": [{"type": "text", "text": value.to_string()}],
@@ -300,7 +301,7 @@ fn reply(
 /// Serve requests from stdin until it closes.
 pub fn serve(root: &Path) -> Result<()> {
     let ready = snapshot_missing(root).is_none();
-    let connection = ready.then(|| open(root)).transpose()?;
+    let mut connection = ready.then(|| open(root)).transpose()?;
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut line = Vec::new();
@@ -335,7 +336,7 @@ pub fn serve(root: &Path) -> Result<()> {
                         if valid_id.is_some() && message.get("jsonrpc") == Some(&json!("2.0")) =>
                     {
                         let params = message.get("params").cloned().unwrap_or(Value::Null);
-                        match reply(root, connection.as_ref(), method, &params) {
+                        match reply(root, &mut connection, method, &params) {
                             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                             Err((code, text)) => {
                                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
