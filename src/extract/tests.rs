@@ -272,7 +272,7 @@ fn invalid_page_counts_unsafe_names_and_manifest_changes_are_refused() {
         error.to_string(),
         "source filename must be a single relative filename"
     );
-    assert!(!root.0.join("extracted.partial/manifest.json").exists());
+    assert!(!root.0.join("extracted.partial").exists());
 
     let root = snapshot(&[("a.pdf", same, json!(1))]);
     let mut changes = fake(&[("one", false)], &[]);
@@ -292,8 +292,55 @@ fn invalid_page_counts_unsafe_names_and_manifest_changes_are_refused() {
 fn oversized_download_manifest_is_refused() {
     let root = snapshot(&[("a.pdf", b"Fabricated PDF bytes", json!(1))]);
     let path = root.0.join("source/manifest.json");
-    let error = read_bounded(&path, 4).unwrap_err();
-    assert_eq!(error.to_string(), "Download manifest exceeds 4 bytes");
+    let limit = usize::try_from(MAX_MANIFEST_BYTES).unwrap();
+    fs::write(&path, vec![b' '; limit + 1]).unwrap();
+    let error = command(&root.0, &fake(&[("one", false)], &[])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("Download manifest exceeds {MAX_MANIFEST_BYTES} bytes")
+    );
+    assert!(!root.0.join("extracted.partial").exists());
+}
+
+#[test]
+fn malformed_manifests_and_missing_entry_fields_are_refused() {
+    for raw in [&b""[..], b"{not json", br#"{"files":[]} trailing"#] {
+        assert!(parse_manifest(raw).is_err(), "{raw:?}");
+    }
+    let same: &[u8] = b"Fabricated PDF bytes";
+    let sha = hash(same);
+    for (entry, expected) in [
+        (
+            json!({"filename": "a.pdf", "sha256": sha, "page_count": -1}),
+            "Download manifest page_count is not a positive integer: a.pdf",
+        ),
+        (
+            json!({"filename": "a.pdf", "sha256": sha, "page_count": null}),
+            "Download manifest page_count is not a positive integer: a.pdf",
+        ),
+        (
+            json!({"filename": "a.pdf", "sha256": sha}),
+            "Download manifest page_count is not a positive integer: a.pdf",
+        ),
+        (
+            json!({"filename": "a.pdf", "page_count": 1}),
+            "Download manifest is missing sha256: a.pdf",
+        ),
+        (
+            json!({"filename": "a.pdf", "sha256": "", "page_count": 1}),
+            "Download manifest is missing sha256: a.pdf",
+        ),
+    ] {
+        let root = snapshot(&[("a.pdf", same, json!(1))]);
+        fs::write(
+            root.0.join("source/manifest.json"),
+            json!({"files": [entry]}).to_string(),
+        )
+        .unwrap();
+        let error = command(&root.0, &fake(&[("one", false)], &[])).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(!root.0.join("extracted.partial").exists());
+    }
 }
 
 /// A one-page PDF of `width` by `height` points whose page draws `content` with

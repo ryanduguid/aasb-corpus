@@ -203,7 +203,7 @@ struct ManifestEntry {
     #[serde(default)]
     filename: String,
     #[serde(default)]
-    sha256: String,
+    sha256: Option<String>,
     page_count: Option<PageCount>,
 }
 
@@ -282,8 +282,8 @@ fn document(
     Ok(Some((row, review, ocr_pages)))
 }
 
-/// Refuses a download manifest whose page counts are not positive integers or disagree for
-/// one SHA-256, before anything is written.
+/// Refuses a download manifest whose filenames, digests or page counts are invalid or
+/// disagree for one SHA-256, before anything is written.
 fn check_counts(manifest: &SourceManifest) -> Result<Vec<ValidatedEntry<'_>>> {
     let Some(ManifestFiles::List(files)) = &manifest.files else {
         return Err("Download manifest has no files list".into());
@@ -291,7 +291,12 @@ fn check_counts(manifest: &SourceManifest) -> Result<Vec<ValidatedEntry<'_>>> {
     let mut counts = HashMap::new();
     let mut validated = Vec::with_capacity(files.len());
     for entry in files {
-        let name = entry.filename.as_str();
+        let name = filename(entry.filename.as_str())?;
+        let sha256 = entry
+            .sha256
+            .as_deref()
+            .filter(|sha| !sha.is_empty())
+            .ok_or_else(|| format!("Download manifest is missing sha256: {name}"))?;
         let count = match entry.page_count {
             Some(PageCount::Integer(count)) if count >= 1 => count,
             _ => {
@@ -301,14 +306,14 @@ fn check_counts(manifest: &SourceManifest) -> Result<Vec<ValidatedEntry<'_>>> {
                 .into());
             }
         };
-        if *counts.entry(entry.sha256.as_str()).or_insert(count) != count {
+        if *counts.entry(sha256).or_insert(count) != count {
             return Err(
                 format!("Download manifest page_count conflicts for one SHA-256: {name}").into(),
             );
         }
         validated.push(ValidatedEntry {
             filename: name,
-            sha256: entry.sha256.as_str(),
+            sha256,
             page_count: count,
         });
     }
@@ -319,21 +324,19 @@ fn check_counts(manifest: &SourceManifest) -> Result<Vec<ValidatedEntry<'_>>> {
 /// `extracted.partial/` and its manifest for inspection and promotes nothing.
 pub(crate) fn command(root: &Path, reader: &impl Reader) -> Result<Value> {
     let source = root.join("source");
-    let manifest_bytes = read_bounded(&source.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+    let manifest_path = source.join("manifest.json");
+    let manifest_bytes = read_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest = parse_manifest(&manifest_bytes)?;
-    let finished = root.join("extracted");
-    let stage = root.join("extracted.partial");
+    let (finished, stage) = (root.join("extracted"), root.join("extracted.partial"));
     if finished.exists() || stage.exists() {
         return Err("Extraction destination already exists; choose a new snapshot".into());
     }
     let files = check_counts(&manifest)?;
     fs::create_dir(&stage)?;
     let mut done = HashSet::new();
-    let mut documents = Vec::new();
-    let mut review_pages = Vec::new();
-    let mut failures = Vec::new();
+    let (mut documents, mut review_pages, mut failures) = (Vec::new(), Vec::new(), Vec::new());
     for entry in &files {
-        let name = filename(entry.filename)?;
+        let name = entry.filename;
         match document(reader, &source.join(name), entry, &stage, &done) {
             Ok(Some((row, review, ocr_pages))) => {
                 done.insert(row.sha256.clone());
@@ -352,7 +355,7 @@ pub(crate) fn command(root: &Path, reader: &impl Reader) -> Result<Value> {
         }
     }
     let manifest_sha = hash(&manifest_bytes);
-    if file_hash(&source.join("manifest.json"))? != manifest_sha {
+    if hash(&read_bounded(&manifest_path, MAX_MANIFEST_BYTES)?) != manifest_sha {
         return Err("Source manifest changed during extraction".into());
     }
     let receipt = Receipt {

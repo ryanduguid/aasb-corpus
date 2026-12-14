@@ -607,9 +607,9 @@ fn snapshot_missing(root: &Path) -> Option<String> {
     (!built).then(|| {
         format!(
             "snapshot_missing: {root} has no index.sqlite3. Build it with `aasb-corpus build {root}`; \
-             if {root} has no extracted/ folder yet, first run `python -X utf8 tools/extract.py {root}` \
-             and `python -X utf8 tools/second_reader.py {root}` from the pdf-inspector environment \
-             (README, 'Rebuild a new snapshot')."
+             if {root} has no extracted/ folder yet, first run `aasb-corpus extract {root}` \
+             (built with `--features extract`) and `python -X utf8 tools/second_reader.py {root}` \
+             from a Python environment with pypdf (README, 'Rebuild a new snapshot')."
         )
     })
 }
