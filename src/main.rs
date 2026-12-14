@@ -597,7 +597,25 @@ fn schema_version(connection: &Connection) -> Result<i64> {
     Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
+/// The refusal every command and MCP tool gives when `root` has no index, naming the
+/// commands that build one.
+fn snapshot_missing(root: &Path) -> Option<String> {
+    let built = root.join("index.sqlite3").is_file();
+    let root = root.display();
+    (!built).then(|| {
+        format!(
+            "snapshot_missing: {root} has no index.sqlite3. Build it with `aasb-corpus build {root}`; \
+             if {root} has no extracted/ folder yet, first run `python -X utf8 tools/extract.py {root}` \
+             and `python -X utf8 tools/second_reader.py {root}` from the pdf-inspector environment \
+             (README, 'Rebuild a new snapshot')."
+        )
+    })
+}
+
 fn open(root: &Path) -> Result<Connection> {
+    if let Some(guidance) = snapshot_missing(root) {
+        return Err(guidance.into());
+    }
     let connection =
         Connection::open_with_flags(root.join("index.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // Version 1 lacks the stem table and version 2 the paragraph table; both stay usable,
