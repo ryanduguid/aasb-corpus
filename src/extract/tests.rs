@@ -78,6 +78,24 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
 }
 
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> T {
+    let mut de = serde_json::Deserializer::from_str(text);
+    let value = T::deserialize(&mut de).unwrap();
+    de.end().unwrap();
+    value
+}
+
+#[derive(Deserialize)]
+struct RecordedFailure {
+    filename: String,
+    error: String,
+}
+
+#[derive(Deserialize)]
+struct FailureReceipt {
+    failures: Vec<RecordedFailure>,
+}
+
 #[test]
 fn every_printed_page_must_be_present_once_in_order() {
     let pages = |numbers: &[u32]| -> Vec<Page> {
@@ -192,10 +210,10 @@ fn fails(damage: fn(&Path), reader: &Fake, pages: u64, reason: &str) {
         "{reason}"
     );
     assert!(!root.0.join("extracted").exists(), "{reason}");
-    let receipt: Value =
-        serde_json::from_str(&read(&root.0.join("extracted.partial/manifest.json"))).unwrap();
-    assert_eq!(receipt["failures"][0]["filename"], "a.pdf", "{reason}");
-    let recorded = receipt["failures"][0]["error"].as_str().unwrap();
+    let receipt: FailureReceipt =
+        parse_json(&read(&root.0.join("extracted.partial/manifest.json")));
+    assert_eq!(receipt.failures[0].filename, "a.pdf", "{reason}");
+    let recorded = &receipt.failures[0].error;
     assert!(recorded.contains(reason), "{reason}: {recorded}");
 }
 
@@ -270,6 +288,14 @@ fn invalid_page_counts_unsafe_names_and_manifest_changes_are_refused() {
     assert!(!root.0.join("extracted.partial/manifest.json").exists());
 }
 
+#[test]
+fn oversized_download_manifest_is_refused() {
+    let root = snapshot(&[("a.pdf", b"Fabricated PDF bytes", json!(1))]);
+    let path = root.0.join("source/manifest.json");
+    let error = read_bounded(&path, 4).unwrap_err();
+    assert_eq!(error.to_string(), "Download manifest exceeds 4 bytes");
+}
+
 /// A one-page PDF of `width` by `height` points whose page draws `content` with
 /// `resources`; object 5 is `resource`.
 fn pdf(width: u32, height: u32, resources: &str, content: &[u8], resource: Vec<u8>) -> Vec<u8> {
@@ -329,7 +355,7 @@ fn the_adapter_reads_native_text_and_ocrs_an_image_only_page() {
     command(&root.0, &PdfInspector::from_env().unwrap()).unwrap();
     let pages = |name: &[u8]| -> Page {
         let folder = root.0.join("extracted").join(hash(name));
-        serde_json::from_str(&read(&folder.join("pages.jsonl"))).unwrap()
+        parse_json(&read(&folder.join("pages.jsonl")))
     };
     let native = pages(&native);
     assert_eq!(

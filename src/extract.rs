@@ -3,15 +3,17 @@
 use super::{Document, Result, file_hash, filename, hash};
 use aasb_corpus::Page;
 use pdf_inspector::vision::{ModelDownloadPolicy, OcrPdfOptions, process_pdf_with_ocr};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The pdf-inspector release `Cargo.lock` holds; a test keeps the two equal.
 const EXTRACTOR_VERSION: &str = "1.26.0";
+/// Upper bound for `source/manifest.json` so an oversized manifest cannot exhaust memory.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One page as pdf-inspector's native reader returns it; `page` counts from 0.
 pub(crate) struct Native {
@@ -189,23 +191,72 @@ fn write_pages(folder: &Path, pages: &[Page]) -> Result<String> {
     file_hash(&page_file)
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PageCount {
+    Integer(u64),
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct ManifestEntry {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    sha256: String,
+    page_count: Option<PageCount>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ManifestFiles {
+    List(Vec<ManifestEntry>),
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct SourceManifest {
+    files: Option<ManifestFiles>,
+}
+
+struct ValidatedEntry<'a> {
+    filename: &'a str,
+    sha256: &'a str,
+    page_count: u64,
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("Download manifest exceeds {limit} bytes").into());
+    }
+    Ok(bytes)
+}
+
+fn parse_manifest(bytes: &[u8]) -> Result<SourceManifest> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let manifest = SourceManifest::deserialize(&mut de)?;
+    de.end()?;
+    Ok(manifest)
+}
+
 /// Extracts one source file into `stage/<sha>/`; `None` for a copy already extracted.
 fn document(
     reader: &impl Reader,
     path: &Path,
-    entry: &Value,
+    entry: &ValidatedEntry<'_>,
     stage: &Path,
     done: &HashSet<String>,
 ) -> Result<Option<(Document, Vec<Review>, usize)>> {
     let sha = file_hash(path)?;
-    if entry["sha256"].as_str() != Some(sha.as_str()) {
+    if entry.sha256 != sha {
         return Err("Source SHA-256 differs from the download manifest".into());
     }
     if done.contains(&sha) {
         return Ok(None);
     }
-    let expected = entry["page_count"].as_u64().unwrap_or_default();
-    let (pages, ocr_pages) = read_pages(reader, path, expected)?;
+    let (pages, ocr_pages) = read_pages(reader, path, entry.page_count)?;
     if file_hash(path)? != sha {
         return Err("Source changed during extraction".into());
     }
@@ -233,34 +284,43 @@ fn document(
 
 /// Refuses a download manifest whose page counts are not positive integers or disagree for
 /// one SHA-256, before anything is written.
-fn check_counts(manifest: &Value) -> Result<&Vec<Value>> {
-    let files = manifest["files"]
-        .as_array()
-        .ok_or("Download manifest has no files list")?;
+fn check_counts(manifest: &SourceManifest) -> Result<Vec<ValidatedEntry<'_>>> {
+    let Some(ManifestFiles::List(files)) = &manifest.files else {
+        return Err("Download manifest has no files list".into());
+    };
     let mut counts = HashMap::new();
+    let mut validated = Vec::with_capacity(files.len());
     for entry in files {
-        let name = entry["filename"].as_str().unwrap_or_default();
-        let count = entry["page_count"]
-            .as_u64()
-            .filter(|count| *count >= 1)
-            .ok_or(format!(
-                "Download manifest page_count is not a positive integer: {name}"
-            ))?;
-        if *counts.entry(&entry["sha256"]).or_insert(count) != count {
+        let name = entry.filename.as_str();
+        let count = match entry.page_count {
+            Some(PageCount::Integer(count)) if count >= 1 => count,
+            _ => {
+                return Err(format!(
+                    "Download manifest page_count is not a positive integer: {name}"
+                )
+                .into());
+            }
+        };
+        if *counts.entry(entry.sha256.as_str()).or_insert(count) != count {
             return Err(
                 format!("Download manifest page_count conflicts for one SHA-256: {name}").into(),
             );
         }
+        validated.push(ValidatedEntry {
+            filename: name,
+            sha256: entry.sha256.as_str(),
+            page_count: count,
+        });
     }
-    Ok(files)
+    Ok(validated)
 }
 
 /// Extracts every source PDF of the snapshot at `root`. A failed document leaves
 /// `extracted.partial/` and its manifest for inspection and promotes nothing.
 pub(crate) fn command(root: &Path, reader: &impl Reader) -> Result<Value> {
     let source = root.join("source");
-    let manifest_bytes = fs::read(source.join("manifest.json"))?;
-    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    let manifest_bytes = read_bounded(&source.join("manifest.json"), MAX_MANIFEST_BYTES)?;
+    let manifest = parse_manifest(&manifest_bytes)?;
     let finished = root.join("extracted");
     let stage = root.join("extracted.partial");
     if finished.exists() || stage.exists() {
@@ -272,8 +332,8 @@ pub(crate) fn command(root: &Path, reader: &impl Reader) -> Result<Value> {
     let mut documents = Vec::new();
     let mut review_pages = Vec::new();
     let mut failures = Vec::new();
-    for entry in files {
-        let name = filename(entry["filename"].as_str().unwrap_or_default())?;
+    for entry in &files {
+        let name = filename(entry.filename)?;
         match document(reader, &source.join(name), entry, &stage, &done) {
             Ok(Some((row, review, ocr_pages))) => {
                 done.insert(row.sha256.clone());
