@@ -17,7 +17,7 @@
 
 </div>
 
-Extract local AASB PDFs into page records and search them through a Rust CLI and SQLite FTS5 index. Results retain the source PDF hash, physical PDF page number, original URL and catalogue version metadata. The corpus is a finding aid; selecting an applicable reporting framework or version remains a separate review.
+Extract local AASB PDFs into page records and search them through a Rust CLI and SQLite FTS5 index. Results retain the source PDF hash, physical PDF page number, original URL and catalogue version metadata. The corpus is a finding aid; selecting an applicable reporting framework or version remains a separate review. Under Schedule 1 Parts 1 and 3 of the *Treasury Laws Amendment (Financial Reporting System Reform) Act 2026* (`C2026A00061`, commenced 1 December 2026), External Reporting Australia replaces the AASB, AUASB and FRC whilst existing AASB standards continue in force under section 362 of the *Australian Securities and Investments Commission Act 2001* and section 1737 of the *Corporations Act 2001*.
 
 `extract` reads the PDFs with the pdf-inspector crate and runs its offline OCR only on the pages it flags. It is a maintainer step: the released binaries and a default build leave it out (see [Rebuild a new snapshot](#rebuild-a-new-snapshot)). `tools/second_reader.py` reads the same PDFs with pypdf, a Python parser independent of pdf-inspector, to confirm paragraph lookups. Extraction, indexing, search, page lookup, quotation checks, verification and the staleness check are Rust. No command uploads documents, calls a model provider or downloads content; only `stale` makes network requests, one HEAD request for each source URL.
 
