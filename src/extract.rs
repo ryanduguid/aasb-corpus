@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The pdf-inspector release `Cargo.lock` holds; a test keeps the two equal.
-const EXTRACTOR_VERSION: &str = "1.26.0";
+const EXTRACTOR_VERSION: &str = "1.27.2";
 /// Upper bound for `source/manifest.json` so an oversized manifest cannot exhaust memory.
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
