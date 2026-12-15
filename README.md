@@ -10,7 +10,7 @@
 <div align="center">
 
 [![tests](https://github.com/ryanduguid/aasb-corpus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ryanduguid/aasb-corpus/actions/workflows/ci.yml) [![Codecov](https://codecov.io/gh/ryanduguid/aasb-corpus/graph/badge.svg)](https://codecov.io/gh/ryanduguid/aasb-corpus) [![Mutation score (disclosure checklists)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fryanduguid%2Faasb-corpus%2Fmain%2F.github%2Fmutation-score%2Fbadge.json)](.github/mutation-score/report.md) [![CodeQL](https://github.com/ryanduguid/aasb-corpus/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/ryanduguid/aasb-corpus/actions/workflows/codeql.yml) [![SonarCloud](https://sonarcloud.io/api/project_badges/measure?project=ryanduguid_aasb-corpus&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=ryanduguid_aasb-corpus)<br>
-[![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/ryanduguid/aasb-corpus.svg)](https://scorecard.dev/viewer/?uri=github.com/ryanduguid/aasb-corpus)<br>
+[![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/ryanduguid/aasb-corpus.svg)](https://scorecard.dev/viewer/?uri=github.com/ryanduguid/aasb-corpus) [![dependency status](https://deps.rs/repo/github/ryanduguid/aasb-corpus/status.svg)](https://deps.rs/repo/github/ryanduguid/aasb-corpus)<br>
 [![licence: Apache-2.0](.github/assets/badges/licence.svg)](LICENSE)
 
 [Install](#install-and-connect-an-mcp-client) · [Current local snapshot](#current-local-snapshot) · [Run](#run) · [Rebuild a new snapshot](#rebuild-a-new-snapshot) · [Checks](#checks) · [Reuse and licence](#reuse-and-licence)
