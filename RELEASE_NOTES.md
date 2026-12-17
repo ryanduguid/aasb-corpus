@@ -1,3 +1,12 @@
+# v0.2.1
+
+Updates `.github/workflows/release.yml` to `release-policy` `v0.15.1`
+(`3c9de7be918bc9a37b90a9c2a16d028c4402bacf`) so Windows release jobs
+extract downloaded policy archives without requiring `unzip` in Git Bash.
+`v0.2.0` was tagged but unpublished because its Windows release job
+failed on that runner change; all functional changes listed under `v0.2.0`
+ship here.
+
 # v0.2.0
 
 Snapshot extraction now runs through a native Rust `extract` command in
