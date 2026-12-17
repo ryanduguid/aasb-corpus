@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ryanduguid/aasb-corpus",
+  "title": "AASB Corpus",
+  "description": "Offline stdio MCP server to search, cite and verify quotes in local AASB PDF snapshots.",
+  "websiteUrl": "https://github.com/ryanduguid/aasb-corpus#install-and-connect-an-mcp-client",
+  "repository": {
+    "url": "https://github.com/ryanduguid/aasb-corpus",
+    "source": "github"
+  },
+  "version": "0.2.1"
+}

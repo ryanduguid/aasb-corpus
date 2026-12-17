@@ -1548,3 +1548,41 @@ fn an_index_of_an_older_schema_still_verifies() {
         );
     }
 }
+
+#[test]
+fn mcp_manifests_match_the_package_version() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let version = env!("CARGO_PKG_VERSION");
+    let server: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("server.json")).unwrap()).unwrap();
+    let glama: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("glama.json")).unwrap()).unwrap();
+    let version_file = fs::read_to_string(root.join("VERSION")).unwrap();
+    assert_eq!(version_file.trim(), version);
+    assert_eq!(
+        server["$schema"],
+        "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+    );
+    assert_eq!(server["name"], "io.github.ryanduguid/aasb-corpus");
+    assert_eq!(server["version"], version);
+    let description = server["description"].as_str().unwrap();
+    assert!(!description.is_empty());
+    assert!(description.chars().count() <= 100);
+    assert_eq!(
+        server["websiteUrl"],
+        "https://github.com/ryanduguid/aasb-corpus#install-and-connect-an-mcp-client"
+    );
+    assert_eq!(
+        server["repository"],
+        json!({"url": "https://github.com/ryanduguid/aasb-corpus", "source": "github"})
+    );
+    assert!(server.get("packages").is_none());
+    assert!(server.get("remotes").is_none());
+    assert_eq!(
+        glama,
+        json!({
+            "$schema": "https://glama.ai/mcp/schemas/server.json",
+            "maintainers": ["ryanduguid"]
+        })
+    );
+}
