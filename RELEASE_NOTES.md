@@ -1,3 +1,21 @@
+# v0.2.0
+
+Snapshot extraction now runs through a native Rust `extract` command in
+place of `tools/extract.py`, gated behind the optional `extract` Cargo
+feature so release and default builds keep their smaller dependency set
+(#60). CLI commands and all 8 MCP tools now return structured
+`snapshot_missing` build guidance when `index.sqlite3` is absent, and
+the MCP server caches its SQLite connection on first open (#68).
+
+This release also notes External Reporting Australia's 1 December 2026
+commencement and the continuation of existing AASB standards in
+`README.md` (#69), publishes the verified mutation score and manual
+workflow (#67) and adds the `deps.rs` badge (#70). Dependencies and
+workflows update `pdf-inspector` to `1.27.2` and `rusqlite` to `0.44.0`
+(#71), alongside `sha2`, `coverage`, `pypdf`, CodeQL, SonarCloud
+coverage verification, review settings and `release-policy` workflow
+updates (#64, #65, #66, #72, #73, #74, #75).
+
 # v0.1.2
 
 The `stale` command now refuses extra arguments with its own usage line
