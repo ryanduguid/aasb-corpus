@@ -3,7 +3,7 @@
 Snapshot extraction now runs through a native Rust `extract` command in
 place of `tools/extract.py`, gated behind the optional `extract` Cargo
 feature so release and default builds keep their smaller dependency set
-(#60). CLI commands and all 8 MCP tools now return structured
+(#60). Index-reading CLI commands and all 8 MCP tools now return
 `snapshot_missing` build guidance when `index.sqlite3` is absent, and
 the MCP server caches its SQLite connection on first open (#68).
 
