@@ -1,0 +1,243 @@
+name: Publish to MCP Registry
+
+# Official MCP Registry publication for io.github.ryanduguid/aasb-corpus.
+# Only a manual dispatch on main can publish. An unprivileged preflight
+# verifies server.json against Cargo.toml, checks the release tag on origin
+# and validates server.json with mcp-publisher before the privileged job
+# publishes that exact verified digest via GitHub OIDC.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MCP_PUBLISHER_VERSION: "1.8.36"
+  MCP_PUBLISHER_SHA256: "3d76bc8282264915d92b5a6ca4b9936f30ab4198224934252e1ca7938b10cde4"
+
+jobs:
+  preflight:
+    name: verify server.json and release tag without credentials
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      server-json-sha256: ${{ steps.validate.outputs.server-json-sha256 }}
+      server-name: ${{ steps.manifest.outputs.server-name }}
+      server-version: ${{ steps.manifest.outputs.server-version }}
+    steps:
+      - name: Refuse any ref other than main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main" \
+            || { echo "registry publication runs only from refs/heads/main, not $GITHUB_REF" >&2; exit 1; }
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify server.json against Cargo.toml and release tag
+        id: manifest
+        env:
+          EXPECTED_SERVER_NAME: io.github.ryanduguid/aasb-corpus
+          EXPECTED_REPO_URL: https://github.com/ryanduguid/aasb-corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          expected_name = os.environ["EXPECTED_SERVER_NAME"]
+          expected_repo = os.environ["EXPECTED_REPO_URL"]
+
+          manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          package = manifest.get("package")
+          pkg_version = package.get("version") if isinstance(package, dict) else None
+          if not isinstance(pkg_version, str) or not re.fullmatch(
+              r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",
+              pkg_version,
+          ):
+              sys.exit(f"Cargo.toml has invalid package.version: {pkg_version!r}")
+
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          if not isinstance(server, dict):
+              sys.exit("server.json must be a JSON object")
+          if server.get("name") != expected_name:
+              sys.exit(f"server.json name {server.get('name')!r} != {expected_name!r}")
+          repo = server.get("repository")
+          if (
+              not isinstance(repo, dict)
+              or repo.get("url") != expected_repo
+              or repo.get("source") != "github"
+          ):
+              sys.exit(f"server.json repository {repo!r} != {expected_repo!r} (github)")
+          if server.get("version") != pkg_version:
+              sys.exit(
+                  f"server.json version {server.get('version')!r} != Cargo.toml {pkg_version!r}"
+              )
+
+          print(pkg_version)
+          PY
+          )"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+          GIT_TERMINAL_PROMPT=0 git ls-remote --tags --exit-code origin "refs/tags/v${version}"
+          {
+            printf 'server-name=%s\n' "$EXPECTED_SERVER_NAME"
+            printf 'server-version=%s\n' "$version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/mcp-publisher_linux_amd64.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --show-error --silent --location --retry 3 \
+            --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$MCP_PUBLISHER_SHA256" "$archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP" mcp-publisher
+          rm -f "$archive"
+
+      - name: Validate server.json and record its SHA-256
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" validate
+          digest="$(sha256sum server.json)"
+          digest="${digest%% *}"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf 'server-json-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: publish the verified server.json
+    needs: preflight
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Mint the GitHub OIDC token MCP Registry verifies.
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Require the server.json the preflight verified
+        env:
+          EXPECTED_SHA256: ${{ needs.preflight.outputs.server-json-sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  server.json\n' "$EXPECTED_SHA256" | sha256sum --check --strict
+
+      - name: Install mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/mcp-publisher_linux_amd64.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --show-error --silent --location --retry 3 \
+            --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$MCP_PUBLISHER_SHA256" "$archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP" mcp-publisher
+          rm -f "$archive"
+
+      - name: Authenticate to MCP Registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+
+      - name: Publish server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher" publish
+
+  readback:
+    name: verify the published MCP Registry entry
+    needs: [preflight, publish]
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the published record on the MCP Registry
+        env:
+          SERVER_NAME: ${{ needs.preflight.outputs.server-name }}
+          SERVER_VERSION: ${{ needs.preflight.outputs.server-version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          name = os.environ["SERVER_NAME"]
+          version = os.environ["SERVER_VERSION"]
+          if not name or not version:
+              sys.exit("SERVER_NAME and SERVER_VERSION must be non-empty")
+
+          url = (
+              "https://registry.modelcontextprotocol.io/v0.1/servers/"
+              f"{urllib.parse.quote(name, safe='')}"
+              f"/versions/{urllib.parse.quote(version, safe='')}"
+          )
+          request = urllib.request.Request(url, headers={"Accept": "application/json"})
+
+          last_error = "no attempts executed"
+          for attempt in range(1, 6):
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      payload = json.load(response)
+              except (
+                  urllib.error.URLError,
+                  http.client.HTTPException,
+                  TimeoutError,
+                  ValueError,
+              ) as exc:
+                  last_error = f"attempt {attempt}: {exc}"
+              else:
+                  server = payload.get("server") if isinstance(payload, dict) else None
+                  if (
+                      isinstance(server, dict)
+                      and server.get("name") == name
+                      and server.get("version") == version
+                  ):
+                      summary_line = f"Verified MCP Registry record for `{name}` `{version}`: {url}\n"
+                      print(summary_line, end="")
+                      summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+                      if summary_path:
+                          with open(summary_path, "a", encoding="utf-8") as handle:
+                              handle.write(summary_line)
+                      sys.exit(0)
+                  last_error = f"attempt {attempt}: unexpected registry payload: {payload!r}"
+              if attempt < 5:
+                  time.sleep(5)
+
+          sys.exit(f"Failed to verify {url}: {last_error}")
+          PY
