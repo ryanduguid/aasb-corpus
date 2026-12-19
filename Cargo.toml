@@ -5,6 +5,19 @@ edition = "2024"
 rust-version = "1.99"
 publish = false
 license = "Apache-2.0"
+repository = "https://github.com/ryanduguid/aasb-corpus"
+
+# `cargo binstall` fetches the release archive for the running target.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [features]
 # `extract`, a maintainer step that loads PDFium and ONNX Runtime at run time; release builds

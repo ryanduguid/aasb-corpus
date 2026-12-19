@@ -10,7 +10,7 @@
 <div align="center">
 
 [![tests](https://github.com/ryanduguid/aasb-corpus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ryanduguid/aasb-corpus/actions/workflows/ci.yml) [![Codecov](https://codecov.io/gh/ryanduguid/aasb-corpus/graph/badge.svg)](https://codecov.io/gh/ryanduguid/aasb-corpus) [![Mutation score (disclosure checklists)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fryanduguid%2Faasb-corpus%2Fmain%2F.github%2Fmutation-score%2Fbadge.json)](.github/mutation-score/report.md) [![CodeQL](https://github.com/ryanduguid/aasb-corpus/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/ryanduguid/aasb-corpus/actions/workflows/codeql.yml) [![SonarCloud](https://sonarcloud.io/api/project_badges/measure?project=ryanduguid_aasb-corpus&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=ryanduguid_aasb-corpus)<br>
-[![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/ryanduguid/aasb-corpus.svg)](https://scorecard.dev/viewer/?uri=github.com/ryanduguid/aasb-corpus) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17187/badge)](https://www.bestpractices.dev/projects/17187) [![dependency status](https://deps.rs/repo/github/ryanduguid/aasb-corpus/status.svg)](https://deps.rs/repo/github/ryanduguid/aasb-corpus)<br>
+[![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/ryanduguid/aasb-corpus.svg)](https://scorecard.dev/viewer/?uri=github.com/ryanduguid/aasb-corpus) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17187/badge)](https://www.bestpractices.dev/projects/17187) [![dependency status](https://deps.rs/repo/github/ryanduguid/aasb-corpus/status.svg)](https://deps.rs/repo/github/ryanduguid/aasb-corpus) [![MCP Registry](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry.modelcontextprotocol.io%2Fv0.1%2Fservers%2Fio.github.ryanduguid%252Faasb-corpus%2Fversions%2Flatest&query=%24.server.version&label=MCP%20Registry&prefix=v)](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.ryanduguid%2Faasb-corpus&version=latest) [![aasb-corpus MCP server on Glama](https://glama.ai/mcp/servers/ryanduguid/aasb-corpus/badges/score.svg)](https://glama.ai/mcp/servers/ryanduguid/aasb-corpus)<br>
 [![licence: Apache-2.0](.github/assets/badges/licence.svg)](LICENSE)
 
 [Install](#install-and-connect-an-mcp-client) · [Current local snapshot](#current-local-snapshot) · [Run](#run) · [Rebuild a new snapshot](#rebuild-a-new-snapshot) · [Checks](#checks) · [Reuse and licence](#reuse-and-licence)
@@ -23,11 +23,51 @@ Extract local AASB PDFs into page records and search them through a Rust CLI and
 
 ## Install and connect an MCP client
 
+Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attaches a prebuilt `aasb-corpus` executable for 6 targets, with `SHA256SUMS`, SBOMs and signed build provenance. Each archive holds the executable at its top level beside `LICENSE`, `NOTICE` and `README.md`. Whichever route installs it, the snapshot it searches is built locally (see [Run](#run)).
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86_64 | `aasb-corpus-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64 | `aasb-corpus-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Intel | `aasb-corpus-<version>-x86_64-apple-darwin.tar.gz` |
+| macOS Apple silicon | `aasb-corpus-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `aasb-corpus-<version>-x86_64-pc-windows-msvc.zip` |
+| Windows arm64 | `aasb-corpus-<version>-aarch64-pc-windows-msvc.zip` |
+
+### Download a release binary
+
+With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download, check and unpack the archive for your platform; for 0.2.1 on Linux x86_64:
+
+```sh
+gh release download v0.2.1 --repo ryanduguid/aasb-corpus \
+  --pattern 'aasb-corpus-0.2.1-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify aasb-corpus-0.2.1-x86_64-unknown-linux-musl.tar.gz \
+  --repo ryanduguid/aasb-corpus --signer-repo ryanduguid/release-policy
+tar -xzf aasb-corpus-0.2.1-x86_64-unknown-linux-musl.tar.gz aasb-corpus
+```
+
+The provenance is signed by a release workflow in `ryanduguid/release-policy`, so `--repo` alone fails; `--signer-repo` names it. Windows archives are `.zip` files holding `aasb-corpus.exe`. Move the executable to a directory on your `PATH`.
+
+### Install with cargo-binstall
+
+```sh
+cargo binstall --git https://github.com/ryanduguid/aasb-corpus aasb-corpus
+```
+
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) reads the release metadata in `Cargo.toml` on `main` and installs the archive for the running target from the release of that version, without compiling. The crate is not on crates.io, hence `--git`.
+
+### Build from source
+
 ```sh
 cargo install --git https://github.com/ryanduguid/aasb-corpus --locked aasb-corpus
 ```
 
-This needs Rust 1.99 or later (and `libssl-dev` or `openssl-devel` on Linux). It installs the `aasb-corpus` executable; the snapshot it searches is built locally (see [Run](#run)). Then point an MCP client at the snapshot directory:
+This needs Rust 1.99 or later (and `libssl-dev` or `openssl-devel` on Linux). It installs the `aasb-corpus` executable.
+
+### Connect an MCP client
+
+Point an MCP client at the snapshot directory:
 
 ```json
 {
