@@ -86,12 +86,6 @@ fn valid_sha(value: &str) -> Result<()> {
 fn literal(text: &str) -> String {
     text.nfkc().collect::<String>().replace('\u{2010}', "-")
 }
-fn words(text: &str) -> Vec<String> {
-    literal(text)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
 
 // Fewer consecutive words than this are too common to locate a quotation.
 const PARTIAL_MIN_WORDS: usize = 4;
@@ -112,18 +106,20 @@ const MAX_PAGE_WORDS: usize = 4_096;
 /// the compatibility rules or after collapsing whitespace; `partial` for the longest run of
 /// consecutive quotation words; otherwise `none`. Comparison stays case-sensitive.
 fn grade_quote(quote: &str, text: &str) -> Result<Value> {
-    let quote_words = words(quote);
+    let norm_quote = literal(quote);
+    let quote_words: Vec<&str> = norm_quote.split_whitespace().collect();
     if quote_words.is_empty() {
         return Err("a blank quotation is not valid".into());
     }
-    let page_words = words(text);
+    let norm_text = literal(text);
+    let page_words: Vec<&str> = norm_text.split_whitespace().collect();
     if page_words.len() > MAX_PAGE_WORDS {
         return Err("an indexed page over 4,096 words is not graded; rebuild the index".into());
     }
     if text.contains(quote) {
         return Ok(json!({"grade":"exact"}));
     }
-    if literal(text).contains(&literal(quote))
+    if norm_text.contains(&norm_quote)
         || page_words
             .windows(quote_words.len())
             .any(|window| window == quote_words)
@@ -133,9 +129,9 @@ fn grade_quote(quote: &str, text: &str) -> Result<Value> {
     // Longest common run of words: run[j] is the run ending at quotation word j.
     let (mut length, mut end) = (0, 0);
     let mut run = vec![0; quote_words.len() + 1];
-    for word in &page_words {
+    for &word in &page_words {
         for j in (1..=quote_words.len()).rev() {
-            run[j] = if &quote_words[j - 1] == word {
+            run[j] = if quote_words[j - 1] == word {
                 run[j - 1] + 1
             } else {
                 0
@@ -1335,7 +1331,7 @@ fn verify_quote(
             "a quotation over 16,384 characters is not graded; quote a shorter passage".into(),
         );
     }
-    if words(quote).len() > MAX_QUOTE_WORDS {
+    if literal(quote).split_whitespace().count() > MAX_QUOTE_WORDS {
         return Err("a quotation over 2,048 words is not graded; quote a shorter passage".into());
     }
     let (aliases, metadata) = aliases_metadata(connection, sha)?;
@@ -1575,8 +1571,7 @@ fn extract_command(_: &Path) -> Result<Value> {
     )
 }
 
-fn run() -> Result<Value> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+fn run(arguments: &[String]) -> Result<Value> {
     if arguments.len() < 2 {
         return Err(
             "usage: aasb-corpus <extract|build|stats|catalogue|search|paragraph|page|verify-quote|verify|checklist|gap-check|mcp|stale> SNAPSHOT [arguments]"
@@ -1638,7 +1633,7 @@ fn main() {
     let outcome = if arguments.len() == 2 && arguments[0] == "mcp" {
         mcp::serve(Path::new(&arguments[1])).map(|()| None)
     } else {
-        run().map(Some)
+        run(&arguments).map(Some)
     };
     match outcome {
         Ok(Some(value)) => {
