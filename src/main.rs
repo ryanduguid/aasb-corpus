@@ -1571,6 +1571,16 @@ fn extract_command(_: &Path) -> Result<Value> {
     )
 }
 
+fn run_search(connection: &Connection, query: &str, raw_flags: &[String]) -> Result<Value> {
+    let mut words = raw_flags.to_vec();
+    let stem = take_flag(&mut words, "--stem");
+    let paragraphs = take_flag(&mut words, "--paragraphs");
+    let mut options = QueryOptions::parse_search(&words)?;
+    options.stem = stem;
+    options.paragraphs = paragraphs;
+    search(connection, query, &options)
+}
+
 fn run(arguments: &[String]) -> Result<Value> {
     if arguments.len() < 2 {
         return Err(
@@ -1589,15 +1599,7 @@ fn run(arguments: &[String]) -> Result<Value> {
     match arguments[0].as_str() {
         "stats" if arguments.len() == 2 => stats(&connection),
         "catalogue" => catalogue(&connection, &QueryOptions::parse(&arguments[2..])?),
-        "search" if arguments.len() >= 3 => {
-            let mut words = arguments[3..].to_vec();
-            let stem = take_flag(&mut words, "--stem");
-            let paragraphs = take_flag(&mut words, "--paragraphs");
-            let mut options = QueryOptions::parse_search(&words)?;
-            options.stem = stem;
-            options.paragraphs = paragraphs;
-            search(&connection, &arguments[2], &options)
-        }
+        "search" if arguments.len() >= 3 => run_search(&connection, &arguments[2], &arguments[3..]),
         "paragraph" if arguments.len() >= 4 => paragraph(
             root,
             &connection,
