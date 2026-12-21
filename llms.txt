@@ -11,7 +11,7 @@ Audience: Australian accountants, auditors and tool builders who need citable pa
 ## What it does
 
 - Builds a snapshot from local AASB PDFs, then indexes it in SQLite FTS5 with whole-page records and a paragraph table.
-- Commands: build, stats, catalogue, search, paragraph, page, verify-quote, verify, checklist, gap-check, mcp and stale.
+- Commands: build, stats, catalogue, search (including `--as-at YYYY-MM-DD` dated supersession flags), paragraph, page, verify-quote, verify, checklist, gap-check, mcp and stale.
 - Serves 8 read-only MCP tools over stdio; `build` and `verify` stay command line only.
 - Checks quotations against the indexed page text and reports whether a snapshot's sources may be behind the publisher (`stale`).
 
