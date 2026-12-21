@@ -114,7 +114,7 @@ A stemmed search finds candidates; its results carry `stemmed` and `stem_boundar
 
 `--paragraphs` ranks stored paragraphs instead of pages, with or without `--stem`. Each result names its `paragraph` label, its reading-order `ordinal` in the PDF and the physical page of its anchor; look the label up with `paragraph` before relying on it. Every query word must fall within one paragraph, so a page search can find a requirement whose words span 2 paragraphs where a paragraph search does not. `--paragraphs` needs an index with the paragraph table (schema 3); rebuild an older index as above to add it.
 
-`--as-at YYYY-MM-DD` (and MCP `as_at` on `search_aasb_pages`) evaluates each hit's catalogue period metadata against that fixed date and attaches `superseded` (`true` when `status` is `superseded`, `false` for `current` or `not_yet_effective`, and `null` when the source states no readable period or rows disagree) alongside `validity` (carrying static `superseded_by` links at `applies_before` on schema 4 indexes regardless of `as_at`) and `as_at_boundary`. It restates catalogue period text and preserves uncertainty where the source is silent; it does not decide reporting-period applicability.
+`--as-at YYYY-MM-DD` (and MCP `as_at` on `search_aasb_pages` and `list_aasb_documents`) evaluates each hit's or document's catalogue period metadata against that fixed date and attaches `superseded` (`true` when `status` is `superseded`, `false` for `current` or `not_yet_effective`, and `null` when the source states no readable period or rows disagree) alongside `validity` (carrying static `superseded_by` links at `applies_before` on schema 4 indexes regardless of `as_at`) and `as_at_boundary`. It restates catalogue period text and preserves uncertainty where the source is silent; it does not decide reporting-period applicability.
 
 ### Choose a standard and PDF version
 
@@ -124,7 +124,7 @@ $snapshot = '<snapshot-dir>'
 & .\target\release\aasb-corpus.exe search $snapshot '"lease liability"' --standard 'AASB 16' --limit 5 --offset 0
 ```
 
-`catalogue` lists document hashes, aliases, version labels and raw period metadata. It supports the same filters and pagination, ordered by document hash. `--standard` matches a complete principal-standard identifier, ignoring case and whitespace: `AASB 1` cannot match `AASB 16`. Related amendment documents remain separate; list them in the unfiltered catalogue or select their exact hash.
+`catalogue` lists document hashes, aliases, version labels and raw period metadata. It supports the same filters (including `--as-at YYYY-MM-DD` for dated supersession flags) and pagination, ordered by document hash. `--standard` matches a complete principal-standard identifier, ignoring case and whitespace: `AASB 1` cannot match `AASB 16`. Related amendment documents remain separate; list them in the unfiltered catalogue or select their exact hash.
 
 `--version` is the full `document_sha256` from the catalogue, which identifies exact PDF bytes even when version labels repeat. Choose the compilation using its metadata and the reporting framework and period. Then set `$version` to that hash:
 
