@@ -1,3 +1,9 @@
+# v0.3.0
+
+`search` and `catalogue` (plus the `search_aasb_pages` and `list_aasb_documents` MCP tools) now accept `--as-at YYYY-MM-DD` / `as_at` to flag each matching document as `current`, `superseded` or `silent` against its stored `superseded_by` validity record (#87, #89).
+
+This release also adds Official MCP Registry (`server.json`) and Glama (`glama.json`) manifests with a manual registry publish workflow (#78, #80), leads installation in `README.md` and `llms.txt` with prebuilt signed release binaries (`gh release download` and `gh attestation verify`) alongside OpenSSF Best Practices and Rustyard badges (#79, #82, #84, #89), deduplicates quote normalisation, argument parsing and document fact queries (#88, #89), adds a pre-tag release manifest preflight (#86), updates the SonarCloud coverage import pin (#81, #85) and pins `.github/workflows/release.yml` to `release-policy` `v0.18.0` (#89).
+
 # v0.2.1
 
 Updates `.github/workflows/release.yml` to `release-policy` `v0.15.1`

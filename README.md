@@ -36,15 +36,15 @@ Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attach
 
 ### Download a release binary
 
-With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download, check and unpack the archive for your platform; for 0.2.1 on Linux x86_64:
+With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download, check and unpack the archive for your platform; for 0.3.0 on Linux x86_64:
 
 ```sh
-gh release download v0.2.1 --repo ryanduguid/aasb-corpus \
-  --pattern 'aasb-corpus-0.2.1-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
+gh release download v0.3.0 --repo ryanduguid/aasb-corpus \
+  --pattern 'aasb-corpus-0.3.0-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify aasb-corpus-0.2.1-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify aasb-corpus-0.3.0-x86_64-unknown-linux-musl.tar.gz \
   --repo ryanduguid/aasb-corpus --signer-repo ryanduguid/release-policy
-tar -xzf aasb-corpus-0.2.1-x86_64-unknown-linux-musl.tar.gz aasb-corpus
+tar -xzf aasb-corpus-0.3.0-x86_64-unknown-linux-musl.tar.gz aasb-corpus
 ```
 
 The provenance is signed by a release workflow in `ryanduguid/release-policy`, so `--repo` alone fails; `--signer-repo` names it. Windows archives are `.zip` files holding `aasb-corpus.exe`. Move the executable to a directory on your `PATH`.
