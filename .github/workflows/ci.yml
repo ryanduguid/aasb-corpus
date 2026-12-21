@@ -210,6 +210,16 @@ jobs:
           path: coverage-python.xml
           retention-days: 1
 
+  # The manifest check release.yml's policy runs on a tag, so a Cargo.toml
+  # publish setting, version or binary the release would refuse fails here,
+  # before anyone tags. The inputs repeat release.yml's.
+  release-preflight:
+    permissions:
+      contents: read
+    uses: ryanduguid/release-policy/.github/workflows/release-binary-preflight.yml@ea7b505c54d8572cd995f0afe61ab00fb402182b
+    with:
+      artifact-stem: aasb-corpus
+
   codecov:
     name: upload coverage to Codecov
     needs: [rust, python]
