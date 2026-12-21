@@ -1306,9 +1306,8 @@ fn assert_earlier_paragraph_and_plain_search(
     assert!(plain["results"][0].get("superseded").is_none());
 }
 
-fn assert_dated_search_mcp_and_errors(fixture: &Fixture, dated: &Value) {
-    // MCP search_aasb_pages matches CLI output and rejects invalid dates;
-    // list_aasb_documents refuses as_at.
+fn assert_dated_search_mcp_and_errors(fixture: &Fixture, dated: &Value, dated_catalogue: &Value) {
+    // MCP search_aasb_pages and list_aasb_documents match CLI output and reject invalid dates.
     let (replies, stderr) = mcp(
         &fixture.0,
         &[
@@ -1318,6 +1317,8 @@ fn assert_dated_search_mcp_and_errors(fixture: &Fixture, dated: &Value) {
                 "arguments":{"query":"fabricated","as_at":"2026-02-29"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_aasb_documents",
                 "arguments":{"as_at":"2027-06-01"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_aasb_documents",
+                "arguments":{"as_at":"2026-02-29"}}}),
         ],
     );
     assert_eq!(stderr, "");
@@ -1328,21 +1329,57 @@ fn assert_dated_search_mcp_and_errors(fixture: &Fixture, dated: &Value) {
         replies[1]["result"]["content"][0]["text"],
         "as_at must be a valid YYYY-MM-DD date"
     );
-    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[2]["result"]["structuredContent"], *dated_catalogue);
+    assert_eq!(replies[3]["result"]["isError"], true);
     assert_eq!(
-        replies[2]["result"]["content"][0]["text"],
-        "unknown argument: as_at"
+        replies[3]["result"]["content"][0]["text"],
+        "as_at must be a valid YYYY-MM-DD date"
     );
 
-    // Invalid CLI dates and catalogue --as-at are refused.
+    // Invalid CLI dates are refused on both search and catalogue.
     let root = fixture.0.to_str().expect("utf-8 fixture root");
     assert!(
         failure(&["search", root, "fabricated", "--as-at", "2026-02-29"])
             .contains("valid YYYY-MM-DD date")
     );
     assert!(
-        failure(&["catalogue", root, "--as-at", "2027-06-01"]).contains("invalid option: --as-at")
+        failure(&["catalogue", root, "--as-at", "2026-02-29"]).contains("valid YYYY-MM-DD date")
     );
+}
+
+fn assert_dated_catalogue_on_fixture(
+    fixture: &Fixture,
+    old: &str,
+    new: &str,
+    silent: &str,
+) -> Value {
+    let dated_catalogue = fixture.call("catalogue", &["--as-at", "2027-06-01"]);
+    assert_eq!(dated_catalogue["filters"]["as_at"], "2027-06-01");
+    assert!(
+        dated_catalogue["boundary"]
+            .as_str()
+            .expect("boundary string")
+            .contains("against as_at")
+    );
+    assert!(dated_catalogue["as_at_boundary"].is_string());
+    assert_eq!(hit_for(&dated_catalogue, old)["superseded"], true);
+    assert_eq!(
+        hit_for(&dated_catalogue, old)["validity"]["superseded_by"],
+        json!([new])
+    );
+    assert_eq!(hit_for(&dated_catalogue, new)["superseded"], false);
+    assert_eq!(hit_for(&dated_catalogue, silent)["superseded"], Value::Null);
+    let plain_catalogue = fixture.call("catalogue", &[]);
+    assert!(
+        plain_catalogue["boundary"]
+            .as_str()
+            .expect("boundary string")
+            .contains("retrieval date")
+    );
+    assert!(plain_catalogue.get("as_at_boundary").is_none());
+    assert!(plain_catalogue["results"][0].get("superseded").is_none());
+    dated_catalogue
 }
 
 #[test]
@@ -1354,10 +1391,11 @@ fn dated_search_flags_current_superseded_and_silent_records() {
 
     let dated = assert_dated_search_on_fixture(&fixture, &old, &new, &silent);
     assert_earlier_paragraph_and_plain_search(&fixture, &old, &new, &silent);
-    assert_dated_search_mcp_and_errors(&fixture, &dated);
+    let dated_catalogue = assert_dated_catalogue_on_fixture(&fixture, &old, &new, &silent);
+    assert_dated_search_mcp_and_errors(&fixture, &dated, &dated_catalogue);
 
     // Schema 3 (no document_facts table) still evaluates status from stored metadata
-    // whilst leaving superseded_by empty.
+    // whilst leaving superseded_by empty on both search and catalogue.
     rusqlite::Connection::open(fixture.0.join("index.sqlite3"))
         .expect("open fixture index")
         .execute_batch("DROP TABLE document_facts; PRAGMA user_version=3;")
@@ -1368,6 +1406,17 @@ fn dated_search_flags_current_superseded_and_silent_records() {
     assert_eq!(legacy_old["validity"]["superseded_by"], json!([]));
     assert_eq!(hit_for(&legacy, &new)["superseded"], false);
     assert_eq!(hit_for(&legacy, &silent)["superseded"], Value::Null);
+    let legacy_catalogue = fixture.call("catalogue", &["--as-at", "2027-06-01"]);
+    assert_eq!(hit_for(&legacy_catalogue, &old)["superseded"], true);
+    assert_eq!(
+        hit_for(&legacy_catalogue, &old)["validity"]["superseded_by"],
+        json!([])
+    );
+    assert_eq!(hit_for(&legacy_catalogue, &new)["superseded"], false);
+    assert_eq!(
+        hit_for(&legacy_catalogue, &silent)["superseded"],
+        Value::Null
+    );
 }
 
 /// The live reference test reads this file; check its shape offline.

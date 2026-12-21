@@ -7,8 +7,8 @@
 //! refused. Nothing is written to stderr whilst serving, so no page text reaches
 //! a log.
 use super::{
-    OptionScope, QueryOptions, Result, catalogue, checklist, context_count, open, page, paragraph,
-    search, snapshot_missing, stats, verify_quote,
+    QueryOptions, Result, catalogue, checklist, context_count, open, page, paragraph, search,
+    snapshot_missing, stats, verify_quote,
 };
 use aasb_corpus::{MAX_LINE, Next, next_line};
 use serde_json::{Map, Value, json};
@@ -24,6 +24,7 @@ fn tools() -> Value {
     let filters = json!({
         "standard": {"type": "string", "description": "Complete principal-standard identifier, such as AASB 16"},
         "version": {"type": "string", "description": "A document_sha256 from list_aasb_documents"},
+        "as_at": {"type": "string", "description": "ISO date (YYYY-MM-DD) for evaluating each document's catalogue validity and superseded flag"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
         "offset": {"type": "integer", "minimum": 0, "default": 0}
     });
@@ -39,10 +40,6 @@ fn tools() -> Value {
     search_properties.insert(
         "paragraphs".into(),
         json!({"type": "boolean", "default": false, "description": "Rank stored paragraphs, with their labels, instead of pages"}),
-    );
-    search_properties.insert(
-        "as_at".into(),
-        json!({"type": "string", "description": "ISO date (YYYY-MM-DD) for evaluating each hit's catalogue validity and superseded flag"}),
     );
     let document =
         json!({"type": "string", "description": "The document_sha256 of one captured PDF"});
@@ -133,7 +130,7 @@ fn required<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str>
 }
 
 /// The filters as the command line spells them, so both share one validation.
-fn options(arguments: &Map<String, Value>, scope: OptionScope) -> Result<QueryOptions> {
+fn options(arguments: &Map<String, Value>) -> Result<QueryOptions> {
     let mut words = Vec::new();
     for (key, flag) in [
         ("standard", "--standard"),
@@ -150,10 +147,7 @@ fn options(arguments: &Map<String, Value>, scope: OptionScope) -> Result<QueryOp
             _ => {}
         }
     }
-    match scope {
-        OptionScope::Search => QueryOptions::parse_search(&words),
-        OptionScope::Catalogue => QueryOptions::parse(&words),
-    }
+    QueryOptions::parse(&words)
 }
 
 fn read_paragraph(root: &Path, connection: &rusqlite::Connection, call: &Value) -> Result<Value> {
@@ -202,7 +196,7 @@ fn call_tool(
                 &PAGING,
                 &["stem", "paragraphs"],
             )?;
-            let mut options = options(&a, OptionScope::Search)?;
+            let mut options = options(&a)?;
             options.stem = a.get("stem").and_then(Value::as_bool).unwrap_or(false);
             options.paragraphs = a
                 .get("paragraphs")
@@ -211,8 +205,8 @@ fn call_tool(
             search(connection, required(&a, "query")?, &options)
         }
         "list_aasb_documents" => {
-            let a = arguments(call, &["standard", "version"], &PAGING, &[])?;
-            catalogue(connection, &options(&a, OptionScope::Catalogue)?)
+            let a = arguments(call, &["standard", "version", "as_at"], &PAGING, &[])?;
+            catalogue(connection, &options(&a)?)
         }
         "read_aasb_paragraph" => read_paragraph(root, connection, call),
         "verify_aasb_quote" => {
@@ -311,6 +305,42 @@ fn reply(
     }
 }
 
+/// Parses one JSON-RPC message line and returns its reply, or `None` for a notification.
+fn dispatch_line(
+    root: &Path,
+    connection: &mut Option<rusqlite::Connection>,
+    line: &[u8],
+) -> Option<Value> {
+    let Ok(message) = serde_json::from_slice::<Value>(line) else {
+        return Some(
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}),
+        );
+    };
+    let method = message.get("method").and_then(Value::as_str);
+    // A request id is a string or an integer, never null.
+    let id = message.get("id");
+    let valid_id = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+    match (id, method) {
+        // A notification, initialized included, needs no reply.
+        (None, Some(_)) => None,
+        (Some(id), Some(method))
+            if valid_id.is_some() && message.get("jsonrpc") == Some(&json!("2.0")) =>
+        {
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            Some(match reply(root, connection, method, &params) {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err((code, text)) => {
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
+                }
+            })
+        }
+        _ => Some(
+            json!({"jsonrpc": "2.0", "id": valid_id.cloned().unwrap_or(Value::Null),
+            "error": {"code": -32600, "message": "invalid request"}}),
+        ),
+    }
+}
+
 /// Serve requests from stdin until it closes.
 pub fn serve(root: &Path) -> Result<()> {
     let ready = snapshot_missing(root).is_none();
@@ -333,35 +363,9 @@ pub fn serve(root: &Path) -> Result<()> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let response = match serde_json::from_slice::<Value>(&line) {
-            Err(_) => {
-                json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})
-            }
-            Ok(message) => {
-                let method = message.get("method").and_then(Value::as_str);
-                // A request id is a string or an integer, never null.
-                let id = message.get("id");
-                let valid_id = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
-                match (id, method) {
-                    // A notification, initialized included, needs no reply.
-                    (None, Some(_)) => continue,
-                    (Some(id), Some(method))
-                        if valid_id.is_some() && message.get("jsonrpc") == Some(&json!("2.0")) =>
-                    {
-                        let params = message.get("params").cloned().unwrap_or(Value::Null);
-                        match reply(root, &mut connection, method, &params) {
-                            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                            Err((code, text)) => {
-                                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
-                            }
-                        }
-                    }
-                    _ => json!({"jsonrpc": "2.0", "id": valid_id.cloned().unwrap_or(Value::Null),
-                        "error": {"code": -32600, "message": "invalid request"}}),
-                }
-            }
-        };
-        writeln!(stdout, "{response}")?;
-        stdout.flush()?;
+        if let Some(response) = dispatch_line(root, &mut connection, &line) {
+            writeln!(stdout, "{response}")?;
+            stdout.flush()?;
+        }
     }
 }
