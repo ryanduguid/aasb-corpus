@@ -1230,26 +1230,17 @@ fn paragraphs_carry_their_citations_validity_and_stated_tier() {
     );
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "checks current, superseded, silent, MCP and legacy-schema dated search over one fixture"
-)]
-fn dated_search_flags_current_superseded_and_silent_records() {
-    let fixture = citing_fixture();
-    let old = hash(&source("leases-old"));
-    let new = hash(&source("leases-new"));
-    let silent = hash(&source("tier"));
-    let hit_for = |response: &Value, sha: &str| -> Value {
-        response["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["document_sha256"] == sha)
-            .cloned()
-            .unwrap()
-    };
+fn hit_for(response: &Value, sha: &str) -> Value {
+    response["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .find(|row| row["document_sha256"] == sha)
+        .cloned()
+        .expect("matching document hit")
+}
 
+fn assert_dated_search_on_fixture(fixture: &Fixture, old: &str, new: &str, silent: &str) -> Value {
     // At 2027-06-01, leases-old is superseded by leases-new, leases-new is current,
     // and tier has no period text so its supersession stays unknown (null).
     let dated = fixture.call("search", &["fabricated", "--as-at", "2027-06-01"]);
@@ -1257,34 +1248,42 @@ fn dated_search_flags_current_superseded_and_silent_records() {
     assert!(
         dated["as_at_boundary"]
             .as_str()
-            .unwrap()
+            .expect("as_at_boundary string")
             .contains("do not decide")
     );
-    let old_hit = hit_for(&dated, &old);
+    let old_hit = hit_for(&dated, old);
     assert_eq!(old_hit["superseded"], true);
     assert_eq!(old_hit["validity"]["status"], "superseded");
     assert_eq!(old_hit["validity"]["as_at"], "2027-06-01");
     assert_eq!(old_hit["validity"]["superseded_by"], json!([new]));
 
-    let new_hit = hit_for(&dated, &new);
+    let new_hit = hit_for(&dated, new);
     assert_eq!(new_hit["superseded"], false);
     assert_eq!(new_hit["validity"]["status"], "current");
     assert_eq!(new_hit["validity"]["as_at"], "2027-06-01");
     assert_eq!(new_hit["validity"]["superseded_by"], json!([]));
 
-    let silent_hit = hit_for(&dated, &silent);
+    let silent_hit = hit_for(&dated, silent);
     assert_eq!(silent_hit["superseded"], Value::Null);
     assert_eq!(silent_hit["validity"]["status"], Value::Null);
     assert_eq!(silent_hit["validity"]["as_at"], "2027-06-01");
+    dated
+}
 
+fn assert_earlier_paragraph_and_plain_search(
+    fixture: &Fixture,
+    old: &str,
+    new: &str,
+    silent: &str,
+) {
     // At 2026-10-15, leases-old is current (superseded: false, static superseded_by kept)
     // and leases-new is not_yet_effective (superseded: false).
     let earlier = fixture.call("search", &["fabricated", "--as-at", "2026-10-15"]);
-    let earlier_old = hit_for(&earlier, &old);
+    let earlier_old = hit_for(&earlier, old);
     assert_eq!(earlier_old["superseded"], false);
     assert_eq!(earlier_old["validity"]["status"], "current");
     assert_eq!(earlier_old["validity"]["superseded_by"], json!([new]));
-    let earlier_new = hit_for(&earlier, &new);
+    let earlier_new = hit_for(&earlier, new);
     assert_eq!(earlier_new["superseded"], false);
     assert_eq!(earlier_new["validity"]["status"], "not_yet_effective");
 
@@ -1293,10 +1292,10 @@ fn dated_search_flags_current_superseded_and_silent_records() {
         "search",
         &["fabricated", "--paragraphs", "--as-at", "2027-06-01"],
     );
-    assert_eq!(hit_for(&dated_paragraphs, &old)["superseded"], true);
-    assert_eq!(hit_for(&dated_paragraphs, &new)["superseded"], false);
+    assert_eq!(hit_for(&dated_paragraphs, old)["superseded"], true);
+    assert_eq!(hit_for(&dated_paragraphs, new)["superseded"], false);
     assert_eq!(
-        hit_for(&dated_paragraphs, &silent)["superseded"],
+        hit_for(&dated_paragraphs, silent)["superseded"],
         Value::Null
     );
 
@@ -1305,7 +1304,9 @@ fn dated_search_flags_current_superseded_and_silent_records() {
     assert!(plain.get("as_at_boundary").is_none());
     assert!(plain["filters"].get("as_at").is_none());
     assert!(plain["results"][0].get("superseded").is_none());
+}
 
+fn assert_dated_search_mcp_and_errors(fixture: &Fixture, dated: &Value) {
     // MCP search_aasb_pages matches CLI output and rejects invalid dates;
     // list_aasb_documents refuses as_at.
     let (replies, stderr) = mcp(
@@ -1321,7 +1322,7 @@ fn dated_search_flags_current_superseded_and_silent_records() {
     );
     assert_eq!(stderr, "");
     assert_eq!(replies[0]["result"]["isError"], false);
-    assert_eq!(replies[0]["result"]["structuredContent"], dated);
+    assert_eq!(replies[0]["result"]["structuredContent"], *dated);
     assert_eq!(replies[1]["result"]["isError"], true);
     assert_eq!(
         replies[1]["result"]["content"][0]["text"],
@@ -1334,7 +1335,7 @@ fn dated_search_flags_current_superseded_and_silent_records() {
     );
 
     // Invalid CLI dates and catalogue --as-at are refused.
-    let root = fixture.0.to_str().unwrap();
+    let root = fixture.0.to_str().expect("utf-8 fixture root");
     assert!(
         failure(&["search", root, "fabricated", "--as-at", "2026-02-29"])
             .contains("valid YYYY-MM-DD date")
@@ -1342,13 +1343,25 @@ fn dated_search_flags_current_superseded_and_silent_records() {
     assert!(
         failure(&["catalogue", root, "--as-at", "2027-06-01"]).contains("invalid option: --as-at")
     );
+}
+
+#[test]
+fn dated_search_flags_current_superseded_and_silent_records() {
+    let fixture = citing_fixture();
+    let old = hash(&source("leases-old"));
+    let new = hash(&source("leases-new"));
+    let silent = hash(&source("tier"));
+
+    let dated = assert_dated_search_on_fixture(&fixture, &old, &new, &silent);
+    assert_earlier_paragraph_and_plain_search(&fixture, &old, &new, &silent);
+    assert_dated_search_mcp_and_errors(&fixture, &dated);
 
     // Schema 3 (no document_facts table) still evaluates status from stored metadata
     // whilst leaving superseded_by empty.
     rusqlite::Connection::open(fixture.0.join("index.sqlite3"))
-        .unwrap()
+        .expect("open fixture index")
         .execute_batch("DROP TABLE document_facts; PRAGMA user_version=3;")
-        .unwrap();
+        .expect("downgrade fixture to schema 3");
     let legacy = fixture.call("search", &["fabricated", "--as-at", "2027-06-01"]);
     let legacy_old = hit_for(&legacy, &old);
     assert_eq!(legacy_old["superseded"], true);
