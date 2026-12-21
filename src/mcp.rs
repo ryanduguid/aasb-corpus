@@ -7,8 +7,8 @@
 //! refused. Nothing is written to stderr whilst serving, so no page text reaches
 //! a log.
 use super::{
-    QueryOptions, Result, catalogue, checklist, context_count, open, page, paragraph, search,
-    snapshot_missing, stats, verify_quote,
+    OptionScope, QueryOptions, Result, catalogue, checklist, context_count, open, page, paragraph,
+    search, snapshot_missing, stats, verify_quote,
 };
 use aasb_corpus::{MAX_LINE, Next, next_line};
 use serde_json::{Map, Value, json};
@@ -39,6 +39,10 @@ fn tools() -> Value {
     search_properties.insert(
         "paragraphs".into(),
         json!({"type": "boolean", "default": false, "description": "Rank stored paragraphs, with their labels, instead of pages"}),
+    );
+    search_properties.insert(
+        "as_at".into(),
+        json!({"type": "string", "description": "ISO date (YYYY-MM-DD) for evaluating each hit's catalogue validity and superseded flag"}),
     );
     let document =
         json!({"type": "string", "description": "The document_sha256 of one captured PDF"});
@@ -129,18 +133,27 @@ fn required<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str>
 }
 
 /// The filters as the command line spells them, so both share one validation.
-fn options(arguments: &Map<String, Value>) -> Result<QueryOptions> {
+fn options(arguments: &Map<String, Value>, scope: OptionScope) -> Result<QueryOptions> {
     let mut words = Vec::new();
-    for key in ["standard", "version", "limit", "offset"] {
+    for (key, flag) in [
+        ("standard", "--standard"),
+        ("version", "--version"),
+        ("as_at", "--as-at"),
+        ("limit", "--limit"),
+        ("offset", "--offset"),
+    ] {
         match arguments.get(key) {
-            Some(Value::String(text)) => words.extend([format!("--{key}"), text.clone()]),
+            Some(Value::String(text)) => words.extend([flag.into(), text.clone()]),
             Some(number @ Value::Number(_)) => {
-                words.extend([format!("--{key}"), number.to_string()]);
+                words.extend([flag.into(), number.to_string()]);
             }
             _ => {}
         }
     }
-    QueryOptions::parse(&words)
+    match scope {
+        OptionScope::Search => QueryOptions::parse_search(&words),
+        OptionScope::Catalogue => QueryOptions::parse(&words),
+    }
 }
 
 fn read_paragraph(root: &Path, connection: &rusqlite::Connection, call: &Value) -> Result<Value> {
@@ -185,11 +198,11 @@ fn call_tool(
         "search_aasb_pages" => {
             let a = arguments(
                 call,
-                &["query", "standard", "version"],
+                &["query", "standard", "version", "as_at"],
                 &PAGING,
                 &["stem", "paragraphs"],
             )?;
-            let mut options = options(&a)?;
+            let mut options = options(&a, OptionScope::Search)?;
             options.stem = a.get("stem").and_then(Value::as_bool).unwrap_or(false);
             options.paragraphs = a
                 .get("paragraphs")
@@ -197,10 +210,10 @@ fn call_tool(
                 .unwrap_or(false);
             search(connection, required(&a, "query")?, &options)
         }
-        "list_aasb_documents" => catalogue(
-            connection,
-            &options(&arguments(call, &["standard", "version"], &PAGING, &[])?)?,
-        ),
+        "list_aasb_documents" => {
+            let a = arguments(call, &["standard", "version"], &PAGING, &[])?;
+            catalogue(connection, &options(&a, OptionScope::Catalogue)?)
+        }
         "read_aasb_paragraph" => read_paragraph(root, connection, call),
         "verify_aasb_quote" => {
             let a = arguments(call, &["document_sha256", "quote"], &["page"], &[])?;

@@ -272,12 +272,42 @@ fn status(periods: &Periods, day: &str) -> Option<&'static str> {
     }
 }
 
-/// The periods a document's catalogue rows state, and its status at the catalogue's
-/// retrieval date: `not_yet_effective` before its first period may begin, `superseded` once
+/// Whether `day` is a valid calendar ISO date `YYYY-MM-DD`.
+pub(crate) fn valid_iso_date(day: &str) -> bool {
+    let b = day.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || ![0, 1, 2, 3, 5, 6, 8, 9]
+            .into_iter()
+            .all(|i| b[i].is_ascii_digit())
+    {
+        return false;
+    }
+    let digit = |i: usize| u32::from(b[i] - b'0');
+    let year = digit(0) * 1000 + digit(1) * 100 + digit(2) * 10 + digit(3);
+    let month = (digit(5) * 10 + digit(6)) as usize;
+    let date = digit(8) * 10 + digit(9);
+    (1000..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&date)
+}
+
+/// Whether `validity` establishes that the document is superseded at `as_at`:
+/// `Some(true)` for `superseded`, `Some(false)` for `current` or
+/// `not_yet_effective`, and `None` when the source is silent or unread.
+pub(crate) fn superseded_flag(validity: &Value) -> Option<bool> {
+    validity["status"]
+        .as_str()
+        .map(|status| status == "superseded")
+}
+
+/// The periods a document's catalogue rows state, and its status at `as_at`:
+/// `not_yet_effective` before its first period may begin, `superseded` once
 /// no period beginning on that date is covered, else `current`. The status needs every row
 /// fully read and agreeing; the dates need every row to state the same periods. `superseded_by` is filled once every document is
 /// known.
-pub(crate) fn validity(catalogue: &Value, metadata: &[Value]) -> Value {
+pub(crate) fn validity_at(as_at: Option<&str>, metadata: &[Value]) -> Value {
     let texts: Vec<&str> = metadata
         .iter()
         .filter_map(|row| row["applies_to_periods_text"].as_str())
@@ -288,7 +318,6 @@ pub(crate) fn validity(catalogue: &Value, metadata: &[Value]) -> Value {
         .filter(|first| stated.iter().all(|p| p == *first))
         .cloned()
         .unwrap_or_default();
-    let as_at = catalogue["retrieved_date"].as_str();
     let statuses: Vec<_> = stated
         .iter()
         .map(|p| as_at.and_then(|day| status(p, day)))
@@ -301,6 +330,12 @@ pub(crate) fn validity(catalogue: &Value, metadata: &[Value]) -> Value {
     json!({"status":status,"as_at":as_at,"applies_from":agreed.from,
         "applies_before":agreed.before,"periods_ending_before":agreed.ends_before,
         "periods_ending_on_or_after":agreed.ends_from,"superseded_by":[],"source_text":texts})
+}
+
+/// The periods a document's catalogue rows state, and its status at the catalogue's
+/// retrieval date.
+pub(crate) fn validity(catalogue: &Value, metadata: &[Value]) -> Value {
+    validity_at(catalogue["retrieved_date"].as_str(), metadata)
 }
 
 #[cfg(test)]
@@ -546,5 +581,70 @@ mod tests {
         ));
         assert_eq!(earlier["status"], "current");
         assert_eq!(earlier["applies_from"], "2026-07-01");
+    }
+
+    #[test]
+    fn valid_iso_date_and_superseded_flag_preserve_calendar_and_unknown_bounds() {
+        for ok in ["2026-10-15", "2024-02-29", "2000-02-29", "1000-01-01"] {
+            assert!(valid_iso_date(ok), "{ok}");
+        }
+        for bad in [
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-01-00",
+            "0999-01-01",
+            "2026/10/15",
+            "2026-10/15",
+            "2026-10-1",
+            "2026-+1-01",
+            "2026-10-é",
+        ] {
+            assert!(!valid_iso_date(bad), "{bad}");
+        }
+        assert_eq!(
+            superseded_flag(&json!({"status": "superseded"})),
+            Some(true)
+        );
+        assert_eq!(superseded_flag(&json!({"status": "current"})), Some(false));
+        assert_eq!(
+            superseded_flag(&json!({"status": "not_yet_effective"})),
+            Some(false)
+        );
+        assert_eq!(superseded_flag(&json!({"status": null})), None);
+    }
+
+    #[test]
+    fn validity_at_treats_expiry_boundaries_as_exclusive() {
+        let boundary = [json!({"applies_to_periods_text":
+            "Applies to periods beginning on or after 1 July 2026 but before 1 January 2027"})];
+        assert_eq!(
+            validity_at(Some("2026-06-30"), &boundary)["status"],
+            "not_yet_effective"
+        );
+        assert_eq!(
+            validity_at(Some("2026-07-01"), &boundary)["status"],
+            "current"
+        );
+        assert_eq!(
+            validity_at(Some("2026-12-31"), &boundary)["status"],
+            "current"
+        );
+        assert_eq!(
+            validity_at(Some("2027-01-01"), &boundary)["status"],
+            "superseded"
+        );
+        let end_bound = [json!({"applies_to_periods_text":
+            "Applies to periods beginning on or after 1 January 2024 that end before 30 June 2024"})];
+        assert_eq!(
+            validity_at(Some("2024-06-29"), &end_bound)["status"],
+            "current"
+        );
+        assert_eq!(
+            validity_at(Some("2024-06-30"), &end_bound)["status"],
+            "superseded"
+        );
     }
 }

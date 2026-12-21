@@ -651,6 +651,7 @@ fn stats(connection: &Connection) -> Result<Value> {
 struct QueryOptions {
     standard: Option<String>,
     version: Option<String>,
+    as_at: Option<String>,
     limit: u32,
     offset: i64,
     stem: bool,
@@ -662,6 +663,7 @@ impl Default for QueryOptions {
         Self {
             standard: None,
             version: None,
+            as_at: None,
             limit: 20,
             offset: 0,
             stem: false,
@@ -670,8 +672,22 @@ impl Default for QueryOptions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionScope {
+    Catalogue,
+    Search,
+}
+
 impl QueryOptions {
     fn parse(arguments: &[String]) -> Result<Self> {
+        Self::parse_with(arguments, OptionScope::Catalogue)
+    }
+
+    fn parse_search(arguments: &[String]) -> Result<Self> {
+        Self::parse_with(arguments, OptionScope::Search)
+    }
+
+    fn parse_with(arguments: &[String], scope: OptionScope) -> Result<Self> {
         let mut options = Self::default();
         let mut seen = std::collections::BTreeSet::new();
         let (pairs, remainder) = arguments.as_chunks::<2>();
@@ -686,6 +702,12 @@ impl QueryOptions {
                 "--version" => {
                     valid_sha(&pair[1])?;
                     options.version = Some(pair[1].clone());
+                }
+                "--as-at" if scope == OptionScope::Search => {
+                    if !derived::valid_iso_date(&pair[1]) {
+                        return Err("as_at must be a valid YYYY-MM-DD date".into());
+                    }
+                    options.as_at = Some(pair[1].clone());
                 }
                 "--limit" => options.limit = pair[1].parse()?,
                 "--offset" => options.offset = pair[1].parse()?,
@@ -708,7 +730,11 @@ impl QueryOptions {
     }
 
     fn filters(&self) -> Value {
-        json!({"standard": self.standard, "version": self.version})
+        let mut filters = json!({"standard": self.standard, "version": self.version});
+        if let Some(as_at) = &self.as_at {
+            filters["as_at"] = json!(as_at);
+        }
+        filters
     }
 }
 
@@ -817,6 +843,11 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
         "filters":options.filters(),"has_more":has_more,
         "next_offset":has_more.then_some(options.offset + i64::from(options.limit)),
         "boundary":"Search covers captured versions; it does not determine reporting-period applicability."});
+    if options.as_at.is_some() {
+        result["as_at_boundary"] = json!(
+            "superseded and validity restate catalogue period text against as_at; null means the source did not state a readable period or rows disagreed. superseded_by lists versions starting at applies_before regardless of as_at. They do not decide reporting-period applicability."
+        );
+    }
     if options.paragraphs {
         result["paragraphs"] = json!(true);
     }
@@ -827,6 +858,52 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
         );
     }
     Ok(result)
+}
+
+/// Evaluates catalogue period metadata at `day` and attaches `superseded` (`true`,
+/// `false` or `null` when the source is silent) plus `validity` to a search hit.
+fn attach_dated_validity(
+    connection: &Connection,
+    sha: &str,
+    metadata: &[Value],
+    day: &str,
+    hit: &mut Value,
+) -> Result<()> {
+    let mut validity = derived::validity_at(Some(day), metadata);
+    if let Some((stored, _)) = document_facts(connection, sha)? {
+        validity["superseded_by"] = stored["superseded_by"].clone();
+    }
+    hit["superseded"] = json!(derived::superseded_flag(&validity));
+    hit["validity"] = validity;
+    Ok(())
+}
+
+struct HitRow {
+    sha: String,
+    page: u32,
+    snippet: String,
+    detail: String,
+    needs_review: bool,
+    aliases: String,
+    metadata: String,
+}
+
+fn build_search_hit(connection: &Connection, row: HitRow, options: &QueryOptions) -> Result<Value> {
+    let version_metadata: Vec<Value> = serde_json::from_str(&row.metadata)?;
+    let mut hit = json!({"document_sha256":row.sha,"pdf_page":row.page,"snippet":row.snippet,
+        "needs_review":row.needs_review,
+        "sources":serde_json::from_str::<Value>(&row.aliases)?,"version_metadata":&version_metadata});
+    if options.paragraphs {
+        let detail: Value = serde_json::from_str(&row.detail)?;
+        hit["paragraph"] = detail[0].clone();
+        hit["ordinal"] = detail[1].clone();
+    } else {
+        hit["provenance"] = json!(row.detail);
+    }
+    if let Some(day) = options.as_at.as_deref() {
+        attach_dated_validity(connection, &row.sha, &version_metadata, day, &mut hit)?;
+    }
+    Ok(hit)
 }
 
 fn search_hits(
@@ -859,32 +936,21 @@ fn search_hits(
     let attempt = statement.query_map(
         params![query, selected, options.limit + 1, options.offset],
         |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-            ))
+            Ok(HitRow {
+                sha: row.get(0)?,
+                page: row.get(1)?,
+                snippet: row.get(2)?,
+                detail: row.get(3)?,
+                needs_review: row.get(4)?,
+                aliases: row.get(5)?,
+                metadata: row.get(6)?,
+            })
         },
     );
     let rows = attempt?;
     let mut hits = Vec::new();
     for row in rows {
-        let (sha, page, snippet, detail, needs_review, aliases, metadata) = row?;
-        let mut hit = json!({"document_sha256":sha,"pdf_page":page,"snippet":snippet,
-            "needs_review":needs_review,
-            "sources":serde_json::from_str::<Value>(&aliases)?,"version_metadata":serde_json::from_str::<Value>(&metadata)?});
-        if options.paragraphs {
-            let detail: Value = serde_json::from_str(&detail)?;
-            hit["paragraph"] = detail[0].clone();
-            hit["ordinal"] = detail[1].clone();
-        } else {
-            hit["provenance"] = json!(detail);
-        }
-        hits.push(hit);
+        hits.push(build_search_hit(connection, row?, options)?);
     }
     Ok(hits)
 }
@@ -1532,7 +1598,7 @@ fn run() -> Result<Value> {
             let mut words = arguments[3..].to_vec();
             let stem = take_flag(&mut words, "--stem");
             let paragraphs = take_flag(&mut words, "--paragraphs");
-            let mut options = QueryOptions::parse(&words)?;
+            let mut options = QueryOptions::parse_search(&words)?;
             options.stem = stem;
             options.paragraphs = paragraphs;
             search(&connection, &arguments[2], &options)
@@ -2308,6 +2374,16 @@ mod tests {
         let options = parse(&["--standard", "AASB 16", "--limit", "3", "--offset", "2"]).unwrap();
         assert_eq!(options.limit, 3);
         assert_eq!(options.offset, 2);
+        assert!(parse(&["--as-at", "2027-06-01"]).is_err());
+        let dated = QueryOptions::parse_search(&[
+            "--standard".into(),
+            "AASB 16".into(),
+            "--as-at".into(),
+            "2027-06-01".into(),
+        ])
+        .unwrap();
+        assert_eq!(dated.as_at.as_deref(), Some("2027-06-01"));
+        assert!(QueryOptions::parse_search(&["--as-at".into(), "2026-02-29".into()]).is_err());
     }
 
     const SOURCE: &[u8] =
