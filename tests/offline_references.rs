@@ -1348,6 +1348,40 @@ fn assert_dated_search_mcp_and_errors(fixture: &Fixture, dated: &Value, dated_ca
     );
 }
 
+fn assert_dated_catalogue_on_fixture(
+    fixture: &Fixture,
+    old: &str,
+    new: &str,
+    silent: &str,
+) -> Value {
+    let dated_catalogue = fixture.call("catalogue", &["--as-at", "2027-06-01"]);
+    assert_eq!(dated_catalogue["filters"]["as_at"], "2027-06-01");
+    assert!(
+        dated_catalogue["boundary"]
+            .as_str()
+            .expect("boundary string")
+            .contains("against as_at")
+    );
+    assert!(dated_catalogue["as_at_boundary"].is_string());
+    assert_eq!(hit_for(&dated_catalogue, old)["superseded"], true);
+    assert_eq!(
+        hit_for(&dated_catalogue, old)["validity"]["superseded_by"],
+        json!([new])
+    );
+    assert_eq!(hit_for(&dated_catalogue, new)["superseded"], false);
+    assert_eq!(hit_for(&dated_catalogue, silent)["superseded"], Value::Null);
+    let plain_catalogue = fixture.call("catalogue", &[]);
+    assert!(
+        plain_catalogue["boundary"]
+            .as_str()
+            .expect("boundary string")
+            .contains("retrieval date")
+    );
+    assert!(plain_catalogue.get("as_at_boundary").is_none());
+    assert!(plain_catalogue["results"][0].get("superseded").is_none());
+    dated_catalogue
+}
+
 #[test]
 fn dated_search_flags_current_superseded_and_silent_records() {
     let fixture = citing_fixture();
@@ -1357,25 +1391,7 @@ fn dated_search_flags_current_superseded_and_silent_records() {
 
     let dated = assert_dated_search_on_fixture(&fixture, &old, &new, &silent);
     assert_earlier_paragraph_and_plain_search(&fixture, &old, &new, &silent);
-
-    // Catalogue --as-at evaluates validity and superseded flags identically and omits them when undated.
-    let dated_catalogue = fixture.call("catalogue", &["--as-at", "2027-06-01"]);
-    assert_eq!(dated_catalogue["filters"]["as_at"], "2027-06-01");
-    assert!(dated_catalogue["as_at_boundary"].is_string());
-    assert_eq!(hit_for(&dated_catalogue, &old)["superseded"], true);
-    assert_eq!(
-        hit_for(&dated_catalogue, &old)["validity"]["superseded_by"],
-        json!([new])
-    );
-    assert_eq!(hit_for(&dated_catalogue, &new)["superseded"], false);
-    assert_eq!(
-        hit_for(&dated_catalogue, &silent)["superseded"],
-        Value::Null
-    );
-    let plain_catalogue = fixture.call("catalogue", &[]);
-    assert!(plain_catalogue.get("as_at_boundary").is_none());
-    assert!(plain_catalogue["results"][0].get("superseded").is_none());
-
+    let dated_catalogue = assert_dated_catalogue_on_fixture(&fixture, &old, &new, &silent);
     assert_dated_search_mcp_and_errors(&fixture, &dated, &dated_catalogue);
 
     // Schema 3 (no document_facts table) still evaluates status from stored metadata

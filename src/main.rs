@@ -765,13 +765,13 @@ fn matching_documents(connection: &Connection, options: &QueryOptions) -> Result
         }
         let mut document = json!({"document_sha256":sha,"page_count":count,
             "sources":serde_json::from_str::<Value>(&aliases)?,"version_metadata":&metadata});
-        if let Some((validity, tier)) = document_facts(connection, &sha)? {
-            document["validity"] = validity;
-            document["reporting_tier"] = tier;
-        }
-        if let Some(day) = options.as_at.as_deref() {
-            attach_dated_validity(connection, &sha, &metadata, day, &mut document)?;
-        }
+        attach_document_facts(
+            connection,
+            &sha,
+            &metadata,
+            options.as_at.as_deref(),
+            &mut document,
+        )?;
         documents.push(document);
     }
     if !version_exists {
@@ -789,10 +789,15 @@ fn catalogue(connection: &Connection, options: &QueryOptions) -> Result<Value> {
         .take(options.limit as usize)
         .collect();
     let has_more = i128::from(options.offset) + i128::from(options.limit) < total as i128;
+    let boundary = if options.as_at.is_some() {
+        "Version identifiers are exact PDF hashes. Catalogue dates do not determine applicability; validity restates them against as_at. Standard filters select principal documents, not related amendments."
+    } else {
+        "Version identifiers are exact PDF hashes. Catalogue dates do not determine applicability; validity only restates them against the catalogue's retrieval date. Standard filters select principal documents, not related amendments."
+    };
     let mut result = json!({"results":results,"filters":options.filters(),"total_documents":total,
         "limit":options.limit,"offset":options.offset,"has_more":has_more,
         "next_offset":has_more.then_some(options.offset + i64::from(options.limit)),
-        "boundary":"Version identifiers are exact PDF hashes. Catalogue dates do not determine applicability; validity only restates them against the catalogue's retrieval date. Standard filters select principal documents, not related amendments."});
+        "boundary":boundary});
     if options.as_at.is_some() {
         result["as_at_boundary"] = json!(AS_AT_BOUNDARY);
     }
@@ -847,21 +852,46 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
     Ok(result)
 }
 
+/// Attaches stored schema-4 facts and, when `as_at` is set, dated validity and
+/// `superseded` flags to a catalogue document in one query.
+fn attach_document_facts(
+    connection: &Connection,
+    sha: &str,
+    metadata: &[Value],
+    as_at: Option<&str>,
+    document: &mut Value,
+) -> Result<()> {
+    let facts = document_facts(connection, sha)?;
+    if let Some((validity, tier)) = &facts {
+        document["validity"] = validity.clone();
+        document["reporting_tier"] = tier.clone();
+    }
+    if let Some(day) = as_at {
+        let mut validity = derived::validity_at(Some(day), metadata);
+        if let Some((stored, _)) = facts {
+            validity["superseded_by"] = stored["superseded_by"].clone();
+        }
+        document["superseded"] = json!(derived::superseded_flag(&validity));
+        document["validity"] = validity;
+    }
+    Ok(())
+}
+
 /// Evaluates catalogue period metadata at `day` and attaches `superseded` (`true`,
-/// `false` or `null` when the source is silent) plus `validity` to a search hit.
+/// `false` or `null` when the source is silent) plus `validity` to a result row.
 fn attach_dated_validity(
     connection: &Connection,
     sha: &str,
     metadata: &[Value],
     day: &str,
-    hit: &mut Value,
+    row: &mut Value,
 ) -> Result<()> {
     let mut validity = derived::validity_at(Some(day), metadata);
     if let Some((stored, _)) = document_facts(connection, sha)? {
         validity["superseded_by"] = stored["superseded_by"].clone();
     }
-    hit["superseded"] = json!(derived::superseded_flag(&validity));
-    hit["validity"] = validity;
+    row["superseded"] = json!(derived::superseded_flag(&validity));
+    row["validity"] = validity;
     Ok(())
 }
 
