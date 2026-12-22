@@ -36,15 +36,15 @@ Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attach
 
 ### Download a release binary
 
-With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download, check and unpack the archive for your platform; for 0.4.0 on Linux x86_64:
+With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download and verify the archive for your platform. These commands install v0.4.1 on Linux x86_64.
 
 ```sh
-gh release download v0.4.0 --repo ryanduguid/aasb-corpus \
-  --pattern 'aasb-corpus-0.4.0-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
+gh release download v0.4.1 --repo ryanduguid/aasb-corpus \
+  --pattern 'aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify aasb-corpus-0.4.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz \
   --repo ryanduguid/aasb-corpus --signer-repo ryanduguid/release-policy
-tar -xzf aasb-corpus-0.4.0-x86_64-unknown-linux-musl.tar.gz aasb-corpus
+tar -xzf aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz aasb-corpus
 ```
 
 The provenance is signed by a release workflow in `ryanduguid/release-policy`, so `--repo` alone fails; `--signer-repo` names it. Windows archives are `.zip` files holding `aasb-corpus.exe`. Move the executable to a directory on your `PATH`.
@@ -83,6 +83,22 @@ Point an MCP client at the snapshot directory:
 `mcp SNAPSHOT` is the command's real form; see [Serve an MCP client](#serve-an-mcp-client) for its 8 read-only tools.
 
 ## Current local snapshot
+
+To apply the paragraph fixes in v0.4.1, copy `source/`, `extracted/`,
+`catalogue.json` and any `second-reader/` folder to a new snapshot directory.
+Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory>`.
+Keep the earlier index with its citations. The page text and source hashes stay
+the same, but a paragraph can now start or end at a different column.
+
+The corrected 22 December 2026 index contains 31,738 paragraphs from 190
+documents and 7,643 pages. Its `index_sha256` is
+`69bc18f1d7838fe734ac8cd03b34c1d8577173e1988d58412b14bd4dc401d663`.
+In the original AASB S2, paragraph 22 on page 11 ends before the deletion
+marker for 23. In the December 2025 compilation, B26 to B28 exclude the
+following headings and B31 continues onto page 24. The 14 recovered labels
+still require review, including 2 with more than one candidate.
+
+### Earlier v0.4.0 index and search results
 
 The 22 December 2026 rebuild used v0.4.0, the 15 October sources and second
 reading, and the corrected 21 November catalogue. It passed `verify` with
@@ -178,9 +194,13 @@ Once `second-reader/` exists, its manifest must have the supported schema and re
 
 Only treat `found` as a located source span; the accounting conclusion remains separate. Lookup excludes recognised contents and copyright notice pages, whose numbered clauses are not paragraphs, and numbered footnotes at a page foot: a bare number that follows neither of the last 2 anchored labels and is below any plain number amongst them, after a paragraph anchored on the same page and not after a heading, with only wrapped text, higher footnote numbers, footers and running headers after it on the page. An underlined label after it, as an amending standard inserts, means it is a paragraph. It bounds output to 20 candidates and withholds candidate text above 64 KiB whilst preserving page references; `search --paragraphs` still matches that text. Unsupported layouts require reading the cited PDF pages. No general PDF-layout accuracy is claimed.
 
-Where extraction puts a deleted paragraph's marker and the next label on one line, as in `C1 [Deleted by the AASB] AusC1.1 …`, each label anchors at its own position. A fragment that starts or ends inside a line carries a one-based `start_column` or inclusive `end_column` in characters. A label that starts inside a line after a sentence end anchors there too when it follows the current label in sequence, the text after it starts with a capital or a deleted marker, the line is not a table row, and the label appears at no other line or sentence start in the PDF. Lines skipped as page-foot footnotes do not count as starts. A sentence end may also carry a footnote marker or closing bold before its space, as in `entity.¹** 2 This`; a label after one anchors only when nothing else in the PDF starts with it, and it does not count against a label after a plain full stop, which reproduced text can repeat after bold. A label alone in the first cell of a table row, as in `|4|Climate-related risks …|||`, anchors when it follows the current label, the next cell starts with a capital or a deleted marker, and the label starts no line, sentence or other row in the PDF; a row holding only the label and its text is not flagged as a table. Any other following label inside a line, such as one that reproduced text repeats, is not anchored; the candidate holding it carries a review reason instead.
+An inline paragraph can start after a deletion or omission marker, or after a sentence when the next label follows in sequence. The fragment records a one-based `start_column` or inclusive `end_column` in characters where a line splits. A deleted range ends the previous paragraph without creating separate entries for the endpoints. A compilation number before a compilation date does not start a paragraph.
 
-Some PDFs set a paragraph number where extraction loses it: in a margin it drops, as in AASB S2 (September 2024) paragraphs 22 and 29, or in a column of bare labels it gives before the text, as in AASB S2 (December 2025) B20 to B31. When the snapshot has a second reading, `build` places such a label where that reading prints it before a paragraph. The label must start no line, sentence or table row on the extracted page and appear once at a line start in the reading's page, followed there by a capital. Its first 6 words after it must occur exactly once on the extracted page at a paragraph start: the page's first line, a line after a blank line, heading, footer, bare label or line ending in `.`, `!`, `?` or `:`, a sentence end inside a line, or closing bold. It must also continue the current label series by at most 2 numbers, or open a lettered series at 1 (as `B1` after `105`), so a page-foot footnote whose number was lost does not anchor. Where 2 labels would start at one place, neither is placed. The bare label lines it replaces are skipped. The candidate always needs review, with the reason that the second reader placed its label, and the second reader does not then confirm it.
+An inline label normally needs a unique start in the PDF. If an appendix repeats it, an explicit deletion or a single line in the second reading with the same label and first 6 words on that page can still locate it. Repeated labels remain ambiguous. Footnote numbers at the page foot do not count. A label after closing bold or a footnote marker must also be unique across table rows unless the second reading or deletion confirms it. A table row can start a paragraph if its first cell contains the next label, the next cell starts with a capital or a deletion marker and the label has no other start. Rows containing only a label and its text count as paragraphs. Other tables need review.
+
+Extraction can drop a label in the margin or move a column of labels above their paragraphs. When a label occurs once at a line start in the second reading and has no start in the extracted page, `build` looks for its first 6 words at a plausible paragraph start. If several starts match, it tries 12 words and then 24. It rejects unresolved ties and competing labels at the same position. Only a jump of up to 2 numbers in the current series or a new lettered series at 1 qualifies. A lettered example can restart at 1 when both 1 and 2 have matching openings. Recovered labels always require review.
+
+Bold or italic headings can share a line with the previous sentence. The index excludes an inline title only if it occupies separate lines and appears once on that page in the second reading. A running section name can also split an unfinished sentence across pages. Check the cited pages whenever the layout leaves a boundary uncertain.
 
 `paragraph SNAPSHOT SHA256 LABEL [--context N] [--as-at YYYY-MM-DD]` supports optional `--context N` (returning up to N, 1 to 5, neighbouring paragraphs on each side of every candidate in reading order under the candidate's `context`: `before`, `after` and its own `ordinal`) and optional `--as-at YYYY-MM-DD` (attaching dated supersession fields `superseded`, `validity` and `as_at_boundary`). Each side stops where the label series changes or restarts, so context does not run from the main text into an appendix or into reproduced text later in the PDF. Neighbours carry the same spans, hashes and review flags as a lookup, but the second reader does not check them: look one up to confirm it. A condition in an adjacent paragraph then arrives with the paragraph that depends on it.
 

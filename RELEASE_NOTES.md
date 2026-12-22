@@ -1,3 +1,9 @@
+# v0.4.1
+
+Rebuild in a new snapshot directory to correct paragraph boundaries. Keep the old index for citations and run `verify` on the new one. The source PDFs and page text stay unchanged.
+
+In AASB S2, paragraph 22 stops before the deletion marker, B26 to B28 exclude following headings and B31 continues onto the next page. The index also separates deleted ranges, checks longer openings when the first 6 words repeat and reuses the same second reading across both passes. Recovered labels still need review and repeated labels remain ambiguous.
+
 # v0.4.0
 
 `paragraph`, `page` and `verify-quote` (plus the `get_aasb_paragraph`, `get_aasb_page` and `verify_aasb_quote` MCP tools) now accept `--as-at YYYY-MM-DD` / `as_at`, matching `search` and `catalogue` by evaluating catalogue `applies_to_periods_text` metadata and attaching `superseded`, `validity` and `as_at_boundary` (#91).
