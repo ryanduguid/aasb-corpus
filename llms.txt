@@ -6,13 +6,14 @@ Latest release: `v0.3.0`
 Audience: Australian accountants, auditors and tool builders who need citable page and paragraph references into AASB standards.
 
 - Repository: https://github.com/ryanduguid/aasb-corpus
+- Official MCP Registry: `io.github.ryanduguid/aasb-corpus` ([`server.json`](https://github.com/ryanduguid/aasb-corpus/blob/main/server.json), [`glama.json`](https://github.com/ryanduguid/aasb-corpus/blob/main/glama.json))
 - Install (prebuilt signed binaries for 6 targets, `SHA256SUMS`, SBOMs and provenance attestations): download with `gh release download` and verify with `gh attestation verify` from [Releases](https://github.com/ryanduguid/aasb-corpus/releases/latest), install with `cargo binstall --git https://github.com/ryanduguid/aasb-corpus aasb-corpus` or build from source with `cargo install --git https://github.com/ryanduguid/aasb-corpus --locked aasb-corpus` (Rust 1.99+). Then connect an MCP client with `aasb-corpus mcp /path/to/snapshot`.
 
 ## What it does
 
 - Builds a snapshot from local AASB PDFs, then indexes it in SQLite FTS5 with whole-page records, a paragraph table and schema 4 derived facts (`cited_by`, `reporting_tier`, `validity`). Existing AASB standards continue in force following External Reporting Australia's 1 December 2026 commencement (`C2026A00061`).
-- Commands: `build`, `stats`, `catalogue` and `search` (both supporting `--as-at YYYY-MM-DD` dated supersession flags), `paragraph`, `page`, `verify-quote`, `verify`, `checklist`, `gap-check`, `mcp` and `stale`.
-- Serves 8 read-only MCP tools over stdio (`search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote`, `read_aasb_page`, `get_aasb_stats`, `list_aasb_s2_requirements`, `check_aasb_gap_analysis`); `build` and `verify` stay command line only.
+- Commands: `build`, `stats`, `verify`, `checklist`, `gap-check`, `mcp`, `stale` and the 5 reading commands `catalogue`, `search`, `paragraph`, `page` and `verify-quote` (all 5 support `--as-at YYYY-MM-DD` dated supersession flags).
+- Serves 8 read-only MCP tools over stdio (`search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote`, `read_aasb_page`, `get_aasb_stats`, `list_aasb_s2_requirements`, `check_aasb_gap_analysis`; the 5 document-reading tools accept optional `as_at` `YYYY-MM-DD`); `build` and `verify` stay command line only.
 - Checks quotations against the indexed page text and reports whether a snapshot's sources may be behind the publisher (`stale`).
 
 ## What it does not do

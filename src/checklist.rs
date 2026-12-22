@@ -225,7 +225,7 @@ fn stored_pages(connection: &Connection, sha: &str) -> Result<Vec<(u32, String)>
 pub(crate) fn checklist(connection: &Connection, sha: &str) -> Result<Value> {
     valid_sha(sha)?;
     require_paragraph_table(connection)?;
-    let (_, metadata) = aliases_metadata(connection, sha)?;
+    let (_, metadata, _) = aliases_metadata(connection, sha)?;
     let compilation = s2_compilation(&metadata).ok_or("the document is not AASB S2")?;
     let (rows, pages) = (
         stored_rows(connection, sha)?,

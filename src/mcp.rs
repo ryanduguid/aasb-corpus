@@ -7,8 +7,8 @@
 //! refused. Nothing is written to stderr whilst serving, so no page text reaches
 //! a log.
 use super::{
-    QueryOptions, Result, catalogue, checklist, context_count, open, page, paragraph, search,
-    snapshot_missing, stats, verify_quote,
+    QueryOptions, Result, catalogue, checklist, open, page, paragraph, paragraph_options,
+    parse_as_at, search, snapshot_missing, stats, verify_quote,
 };
 use aasb_corpus::{MAX_LINE, Next, next_line};
 use serde_json::{Map, Value, json};
@@ -43,37 +43,39 @@ fn tools() -> Value {
     );
     let document =
         json!({"type": "string", "description": "The document_sha256 of one captured PDF"});
+    let as_at = filters["as_at"].clone();
     let mut tools = vec![
         json!({"name": "search_aasb_pages",
-         "description": "Rank pages of the captured AASB PDFs for a query, with physical page numbers and version metadata.",
+         "description": "Rank pages or stored paragraphs of captured AASB PDFs for a query, with physical page numbers, optional stemming, version metadata and optional as_at supersession flags.",
          "inputSchema": {"type": "object", "properties": search_properties, "required": ["query"], "additionalProperties": false},
          "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
         json!({"name": "list_aasb_documents",
-         "description": "List captured documents with their hashes, aliases and version labels. Catalogue dates do not determine applicability.",
+         "description": "List captured AASB documents with hashes, aliases, version labels and optional as_at supersession flags. Catalogue dates do not determine applicability.",
          "inputSchema": {"type": "object", "properties": filters, "additionalProperties": false},
          "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
         json!({"name": "read_aasb_paragraph",
-         "description": "Look up a paragraph label in one captured PDF; only status found is a located source span.",
+         "description": "Look up a paragraph label in one captured PDF with optional context and as_at supersession status; only status found is a located source span.",
          "inputSchema": {"type": "object", "properties": {"document_sha256": document, "label": {"type": "string", "description": "Such as 26, B19, Aus25.1 or BC1"},
-                         "context": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Neighbouring paragraphs to return on each side"}},
+                         "context": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Neighbouring paragraphs to return on each side"},
+                         "as_at": as_at},
                          "required": ["document_sha256", "label"], "additionalProperties": false},
          "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
         json!({"name": "verify_aasb_quote",
-         "description": "Grade a case-sensitive quotation against a captured PDF; verified is true only for an exact match on the named page. A quotation over 2,048 words is refused.",
-         "inputSchema": {"type": "object", "properties": {"document_sha256": document, "page": {"type": "integer", "minimum": 1}, "quote": {"type": "string", "maxLength": 16384}},
+         "description": "Grade a case-sensitive quotation against a captured PDF with optional as_at supersession status; verified is true only for an exact match on the named page. A quotation over 2,048 words is refused.",
+         "inputSchema": {"type": "object", "properties": {"document_sha256": document, "page": {"type": "integer", "minimum": 1}, "quote": {"type": "string", "maxLength": 16384}, "as_at": as_at},
                          "required": ["document_sha256", "quote"], "additionalProperties": false},
          "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
     ];
-    tools.extend(more_tools(&document));
+    tools.extend(more_tools(&document, &as_at));
     Value::Array(tools)
 }
 
 /// The page, stats and AASB S2 tools, which take only a document hash or nothing.
-fn more_tools(document: &Value) -> Vec<Value> {
+fn more_tools(document: &Value, as_at: &Value) -> Vec<Value> {
     vec![
         json!({"name": "read_aasb_page",
-         "description": "Return the indexed text of one physical page of a captured PDF, with its provenance and review flag.",
-         "inputSchema": {"type": "object", "properties": {"document_sha256": document, "page": {"type": "integer", "minimum": 1}},
+         "description": "Return the indexed text of one physical page of a captured PDF, with provenance, review flag and optional as_at supersession status.",
+         "inputSchema": {"type": "object", "properties": {"document_sha256": document, "page": {"type": "integer", "minimum": 1}, "as_at": as_at},
                          "required": ["document_sha256", "page"], "additionalProperties": false},
          "annotations": {"readOnlyHint": true, "openWorldHint": false}}),
         json!({"name": "get_aasb_stats",
@@ -150,18 +152,32 @@ fn options(arguments: &Map<String, Value>) -> Result<QueryOptions> {
     QueryOptions::parse(&words)
 }
 
+fn optional_as_at(arguments: &Map<String, Value>) -> Result<Option<String>> {
+    match arguments.get("as_at").and_then(Value::as_str) {
+        Some(day) => parse_as_at(day).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn read_paragraph(root: &Path, connection: &rusqlite::Connection, call: &Value) -> Result<Value> {
-    let a = arguments(call, &["document_sha256", "label"], &["context"], &[])?;
+    let a = arguments(
+        call,
+        &["document_sha256", "label", "as_at"],
+        &["context"],
+        &[],
+    )?;
     let context = match a.get("context") {
-        Some(count) => context_count(&["--context".into(), count.to_string()])?,
+        Some(count) => paragraph_options(&["--context".into(), count.to_string()])?.0,
         None => None,
     };
+    let as_at = optional_as_at(&a)?;
     paragraph(
         root,
         connection,
         required(&a, "document_sha256")?,
         required(&a, "label")?,
         context,
+        as_at.as_deref(),
     )
 }
 
@@ -210,17 +226,19 @@ fn call_tool(
         }
         "read_aasb_paragraph" => read_paragraph(root, connection, call),
         "verify_aasb_quote" => {
-            let a = arguments(call, &["document_sha256", "quote"], &["page"], &[])?;
+            let a = arguments(call, &["document_sha256", "quote", "as_at"], &["page"], &[])?;
             let page = match a.get("page").and_then(Value::as_u64) {
                 Some(page) => Some(u32::try_from(page).map_err(|_| "page is too large")?),
                 None => None,
             };
+            let as_at = optional_as_at(&a)?;
             verify_quote(
                 root,
                 connection,
                 required(&a, "document_sha256")?,
                 page,
                 required(&a, "quote")?,
+                as_at.as_deref(),
             )
         }
         _ => other_tool(connection, name, call),
@@ -231,13 +249,19 @@ fn call_tool(
 fn other_tool(connection: &rusqlite::Connection, name: &str, call: &Value) -> Result<Value> {
     match name {
         "read_aasb_page" => {
-            let a = arguments(call, &["document_sha256"], &["page"], &[])?;
+            let a = arguments(call, &["document_sha256", "as_at"], &["page"], &[])?;
             let number = a
                 .get("page")
                 .and_then(Value::as_u64)
                 .ok_or("missing argument: page")?;
             let number = u32::try_from(number).map_err(|_| "page is too large")?;
-            page(connection, required(&a, "document_sha256")?, number)
+            let as_at = optional_as_at(&a)?;
+            page(
+                connection,
+                required(&a, "document_sha256")?,
+                number,
+                as_at.as_deref(),
+            )
         }
         "get_aasb_stats" => {
             arguments(call, &[], &[], &[])?;
@@ -270,7 +294,7 @@ fn reply(
             Ok(
                 json!({"protocolVersion": version, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "aasb-corpus", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Read-only search of one local AASB snapshot. Results cite exact PDF hashes and physical pages; check any quotation with verify_aasb_quote. Nothing here determines accounting applicability."}),
+                "instructions": "Read-only search of one local AASB snapshot. Results cite exact PDF hashes and physical pages; pass as_at (YYYY-MM-DD) for dated supersession flags, verify quotations with verify_aasb_quote and check AASB S2 disclosures with list_aasb_s2_requirements and check_aasb_gap_analysis. Nothing here determines accounting applicability."}),
             )
         }
         "ping" => Ok(json!({})),
