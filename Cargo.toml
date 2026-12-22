@@ -3,6 +3,7 @@ name = "aasb-corpus"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
+description = "Offline Rust CLI and SQLite FTS5 index for local Australian Accounting Standards (AASB) PDFs, with source hashes."
 publish = false
 license = "Apache-2.0"
 repository = "https://github.com/ryanduguid/aasb-corpus"

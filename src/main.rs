@@ -688,10 +688,7 @@ impl QueryOptions {
                     options.version = Some(pair[1].clone());
                 }
                 "--as-at" => {
-                    if !derived::valid_iso_date(&pair[1]) {
-                        return Err("as_at must be a valid YYYY-MM-DD date".into());
-                    }
-                    options.as_at = Some(pair[1].clone());
+                    options.as_at = Some(parse_as_at(&pair[1])?);
                 }
                 "--limit" => options.limit = pair[1].parse()?,
                 "--offset" => options.offset = pair[1].parse()?,
@@ -852,6 +849,15 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
     Ok(result)
 }
 
+fn apply_as_at(stored: Option<&Value>, metadata: &[Value], day: &str, row: &mut Value) {
+    let mut validity = derived::validity_at(Some(day), metadata);
+    if let Some(stored_validity) = stored {
+        validity["superseded_by"] = stored_validity["superseded_by"].clone();
+    }
+    row["superseded"] = json!(derived::superseded_flag(&validity));
+    row["validity"] = validity;
+}
+
 /// Attaches stored schema-4 facts and, when `as_at` is set, dated validity and
 /// `superseded` flags to a catalogue document in one query.
 fn attach_document_facts(
@@ -867,12 +873,28 @@ fn attach_document_facts(
         document["reporting_tier"] = tier.clone();
     }
     if let Some(day) = as_at {
-        let mut validity = derived::validity_at(Some(day), metadata);
-        if let Some((stored, _)) = facts {
-            validity["superseded_by"] = stored["superseded_by"].clone();
-        }
-        document["superseded"] = json!(derived::superseded_flag(&validity));
-        document["validity"] = validity;
+        apply_as_at(facts.as_ref().map(|(v, _)| v), metadata, day, document);
+    }
+    Ok(())
+}
+
+fn parse_as_at(day: &str) -> Result<String> {
+    if !derived::valid_iso_date(day) {
+        return Err("as_at must be a valid YYYY-MM-DD date".into());
+    }
+    Ok(day.into())
+}
+
+fn attach_optional_as_at(
+    connection: &Connection,
+    sha: &str,
+    metadata: &[Value],
+    as_at: Option<&str>,
+    result: &mut Value,
+) -> Result<()> {
+    if let Some(day) = as_at {
+        attach_dated_validity(connection, sha, metadata, day, result)?;
+        result["as_at_boundary"] = json!(AS_AT_BOUNDARY);
     }
     Ok(())
 }
@@ -886,12 +908,8 @@ fn attach_dated_validity(
     day: &str,
     row: &mut Value,
 ) -> Result<()> {
-    let mut validity = derived::validity_at(Some(day), metadata);
-    if let Some((stored, _)) = document_facts(connection, sha)? {
-        validity["superseded_by"] = stored["superseded_by"].clone();
-    }
-    row["superseded"] = json!(derived::superseded_flag(&validity));
-    row["validity"] = validity;
+    let facts = document_facts(connection, sha)?;
+    apply_as_at(facts.as_ref().map(|(v, _)| v), metadata, day, row);
     Ok(())
 }
 
@@ -1184,24 +1202,46 @@ fn document_pages(connection: &Connection, sha: &str) -> Result<Vec<Page>> {
     Ok(pages)
 }
 
+fn attach_paragraph_facts(
+    connection: &Connection,
+    sha: &str,
+    metadata: &[Value],
+    label: &str,
+    as_at: Option<&str>,
+    result: &mut Value,
+) -> Result<()> {
+    let facts = document_facts(connection, sha)?;
+    if let Some((validity, tier)) = &facts {
+        result["cited_by"] = cited_by(connection, metadata, label)?;
+        result["validity"] = validity.clone();
+        result["reporting_tier"] = tier.clone();
+        result["derived_boundary"] = json!(DERIVED_BOUNDARY);
+    }
+    if let Some(day) = as_at {
+        apply_as_at(facts.as_ref().map(|(v, _)| v), metadata, day, result);
+        result["as_at_boundary"] = json!(AS_AT_BOUNDARY);
+    }
+    Ok(())
+}
+
 fn paragraph(
     root: &Path,
     connection: &Connection,
     sha: &str,
     label: &str,
     context: Option<i64>,
+    as_at: Option<&str>,
 ) -> Result<Value> {
     let (aliases, metadata) = aliases_metadata(connection, sha)?;
     paragraphs::check_label(label)?;
     if context.is_some() {
         require_paragraph_table(connection)?;
     }
-    let attempt = connection.query_row(
+    let page_count: u32 = connection.query_row(
         "SELECT page_count FROM documents WHERE sha256=?1",
         [sha],
         |r| r.get(0),
-    );
-    let page_count: u32 = attempt?;
+    )?;
     let (mut result, ordinals) = candidates(connection, sha, label)?;
     let sources: Value = serde_json::from_str(&aliases)?;
     // A reading of replaced or removed source bytes cannot confirm the indexed text.
@@ -1222,16 +1262,18 @@ fn paragraph(
     if let Some(context) = context {
         add_context(connection, sha, &mut result, &ordinals, context)?;
     }
-    if let Some((validity, tier)) = document_facts(connection, sha)? {
-        let metadata: Vec<Value> = serde_json::from_str(&metadata)?;
-        result["cited_by"] = cited_by(connection, &metadata, label)?;
-        result["validity"] = validity;
-        result["reporting_tier"] = tier;
-        result["derived_boundary"] = json!(DERIVED_BOUNDARY);
-    }
+    let version_metadata: Vec<Value> = serde_json::from_str(&metadata)?;
+    attach_paragraph_facts(
+        connection,
+        sha,
+        &version_metadata,
+        label,
+        as_at,
+        &mut result,
+    )?;
     result["document_sha256"] = json!(sha);
     result["sources"] = sources;
-    result["version_metadata"] = serde_json::from_str(&metadata)?;
+    result["version_metadata"] = json!(version_metadata);
     Ok(result)
 }
 
@@ -1244,19 +1286,39 @@ fn take_flag(arguments: &mut Vec<String>, flag: &str) -> bool {
     position.is_some()
 }
 
-/// Parses the paragraph `--context` count: 1 to 5 neighbours on each side.
-fn context_count(arguments: &[String]) -> Result<Option<i64>> {
+/// Parses the paragraph options: `--context N` (1 to 5) and `--as-at YYYY-MM-DD`.
+fn paragraph_options(arguments: &[String]) -> Result<(Option<i64>, Option<String>)> {
+    if !arguments.len().is_multiple_of(2) {
+        return Err("invalid paragraph option; use --context N or --as-at YYYY-MM-DD".into());
+    }
+    let mut context = None;
+    let mut as_at = None;
+    for pair in arguments.as_chunks::<2>().0 {
+        match pair[0].as_str() {
+            "--context" if context.is_none() => match pair[1].parse() {
+                Ok(count @ 1..=5) => context = Some(count),
+                _ => return Err("context must be 1 to 5 paragraphs".into()),
+            },
+            "--as-at" if as_at.is_none() => as_at = Some(parse_as_at(&pair[1])?),
+            _ => {
+                return Err(
+                    "invalid paragraph option; use --context N or --as-at YYYY-MM-DD".into(),
+                );
+            }
+        }
+    }
+    Ok((context, as_at))
+}
+
+fn optional_as_at_arg(arguments: &[String]) -> Result<Option<String>> {
     match arguments {
         [] => Ok(None),
-        [option, count] if option == "--context" => match count.parse() {
-            Ok(count @ 1..=5) => Ok(Some(count)),
-            _ => Err("context must be 1 to 5 paragraphs".into()),
-        },
-        _ => Err("invalid paragraph option; use --context N".into()),
+        [flag, day] if flag == "--as-at" => parse_as_at(day).map(Some),
+        _ => Err("invalid command or arguments".into()),
     }
 }
 
-fn page(connection: &Connection, sha: &str, number: u32) -> Result<Value> {
+fn page(connection: &Connection, sha: &str, number: u32, as_at: Option<&str>) -> Result<Value> {
     valid_sha(sha)?;
     let (text, provenance, needs_review, aliases, metadata) = connection.query_row(
         "SELECT p.text,p.provenance,p.needs_review,d.aliases,d.metadata FROM pages p
@@ -1272,11 +1334,12 @@ fn page(connection: &Connection, sha: &str, number: u32) -> Result<Value> {
             ))
         },
     )?;
-    Ok(
-        json!({"document_sha256":sha,"pdf_page":number,"text":text,"provenance":provenance,
+    let version_metadata: Vec<Value> = serde_json::from_str(&metadata)?;
+    let mut result = json!({"document_sha256":sha,"pdf_page":number,"text":text,"provenance":provenance,
         "needs_review":needs_review,"sources":serde_json::from_str::<Value>(&aliases)?,
-        "version_metadata":serde_json::from_str::<Value>(&metadata)?}),
-    )
+        "version_metadata":&version_metadata});
+    attach_optional_as_at(connection, sha, &version_metadata, as_at, &mut result)?;
+    Ok(result)
 }
 
 /// Rehashes each source file recorded for a PDF and returns one reason per faulty file;
@@ -1348,6 +1411,7 @@ fn verify_quote(
     sha: &str,
     number: Option<u32>,
     quote: &str,
+    as_at: Option<&str>,
 ) -> Result<Value> {
     if quote.chars().count() > MAX_QUOTE_CHARS {
         return Err(
@@ -1372,6 +1436,29 @@ fn verify_quote(
             "pages":located.into_iter().take(20).collect::<Vec<_>>()})
     };
     let sources: Value = serde_json::from_str(&aliases)?;
+    let reasons = verify_quote_reasons(root, sha, number, &result, &sources)?;
+    let verified = reasons.is_empty();
+    result["verified"] = json!(verified);
+    result["unverified_reasons"] = json!(reasons);
+    result["matches"] = json!(verified);
+    result["document_sha256"] = json!(sha);
+    result["sources"] = sources;
+    let version_metadata: Vec<Value> = serde_json::from_str(&metadata)?;
+    attach_optional_as_at(connection, sha, &version_metadata, as_at, &mut result)?;
+    result["version_metadata"] = json!(version_metadata);
+    result["boundary"] = json!(
+        "Only an exact match on a named native page of the selected PDF, with its source files unchanged, is verified. Normalised and partial grades, OCR or review pages and searches without a page locate candidates for review. A text match does not establish accounting applicability."
+    );
+    Ok(result)
+}
+
+fn verify_quote_reasons(
+    root: &Path,
+    sha: &str,
+    number: Option<u32>,
+    result: &Value,
+    sources: &Value,
+) -> Result<Vec<String>> {
     let mut reasons: Vec<String> = Vec::new();
     if number.is_none() {
         reasons.push("No page was named; a search only locates candidate pages.".into());
@@ -1382,19 +1469,8 @@ fn verify_quote(
     if number.is_some() && (result["provenance"] != "native" || result["needs_review"] != false) {
         reasons.push("The page is OCR text or flagged for review.".into());
     }
-    reasons.extend(source_problems(root, sha, &sources)?);
-    let verified = reasons.is_empty();
-    result["verified"] = json!(verified);
-    result["unverified_reasons"] = json!(reasons);
-    // Retained for existing callers, with the stricter meaning.
-    result["matches"] = json!(verified);
-    result["document_sha256"] = json!(sha);
-    result["sources"] = sources;
-    result["version_metadata"] = serde_json::from_str(&metadata)?;
-    result["boundary"] = json!(
-        "Only an exact match on a named native page of the selected PDF, with its source files unchanged, is verified. Normalised and partial grades, OCR or review pages and searches without a page locate candidates for review. A text match does not establish accounting applicability."
-    );
-    Ok(result)
+    reasons.extend(source_problems(root, sha, sources)?);
+    Ok(reasons)
 }
 
 /// The stored paragraphs must be exactly those the indexed pages yield today.
@@ -1604,6 +1680,30 @@ fn run_search(connection: &Connection, query: &str, raw_flags: &[String]) -> Res
     search(connection, query, &options)
 }
 
+fn run_verify_quote(root: &Path, connection: &Connection, arguments: &[String]) -> Result<Value> {
+    let (positional, as_at) = if arguments.len() >= 4 && arguments[arguments.len() - 2] == "--as-at"
+    {
+        (
+            &arguments[..arguments.len() - 2],
+            Some(parse_as_at(&arguments[arguments.len() - 1])?),
+        )
+    } else {
+        (arguments, None)
+    };
+    match positional {
+        [sha, quote] => verify_quote(root, connection, sha, None, quote, as_at.as_deref()),
+        [sha, page_arg, quote] => verify_quote(
+            root,
+            connection,
+            sha,
+            Some(page_arg.parse()?),
+            quote,
+            as_at.as_deref(),
+        ),
+        _ => Err("invalid command or arguments".into()),
+    }
+}
+
 fn run(arguments: &[String]) -> Result<Value> {
     if arguments.len() < 2 {
         return Err(
@@ -1619,31 +1719,27 @@ fn run(arguments: &[String]) -> Result<Value> {
         _ => {}
     }
     let connection = open(root)?;
-    match arguments[0].as_str() {
-        "stats" if arguments.len() == 2 => stats(&connection),
-        "catalogue" => catalogue(&connection, &QueryOptions::parse(&arguments[2..])?),
-        "search" if arguments.len() >= 3 => run_search(&connection, &arguments[2], &arguments[3..]),
-        "paragraph" if arguments.len() >= 4 => paragraph(
-            root,
-            &connection,
-            &arguments[2],
-            &arguments[3],
-            context_count(&arguments[4..])?,
-        ),
-        "page" if arguments.len() == 4 => page(&connection, &arguments[2], arguments[3].parse()?),
-        "verify" if arguments.len() == 2 => verify(root, &connection),
-        "checklist" if arguments.len() == 3 => checklist::checklist(&connection, &arguments[2]),
-        "gap-check" if arguments.len() == 4 => gap_check(&connection, &arguments[2], &arguments[3]),
-        "verify-quote" if arguments.len() == 4 => {
-            verify_quote(root, &connection, &arguments[2], None, &arguments[3])
+    match arguments
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["stats", _] => stats(&connection),
+        ["catalogue", _, ..] => catalogue(&connection, &QueryOptions::parse(&arguments[2..])?),
+        ["search", _, query, ..] => run_search(&connection, query, &arguments[3..]),
+        ["paragraph", _, doc, label, ..] => {
+            let (context, as_at) = paragraph_options(&arguments[4..])?;
+            paragraph(root, &connection, doc, label, context, as_at.as_deref())
         }
-        "verify-quote" if arguments.len() == 5 => verify_quote(
-            root,
-            &connection,
-            &arguments[2],
-            Some(arguments[3].parse()?),
-            &arguments[4],
-        ),
+        ["page", _, doc, num, ..] => {
+            let as_at = optional_as_at_arg(&arguments[4..])?;
+            page(&connection, doc, num.parse()?, as_at.as_deref())
+        }
+        ["verify", _] => verify(root, &connection),
+        ["checklist", _, doc] => checklist::checklist(&connection, doc),
+        ["gap-check", _, doc, path] => gap_check(&connection, doc, path),
+        ["verify-quote", _, _, _, ..] => run_verify_quote(root, &connection, &arguments[2..]),
         _ => Err("invalid command or arguments".into()),
     }
 }
@@ -1864,11 +1960,11 @@ mod tests {
         let (root, connection, sha) = quote_fixture();
         // Characters, not bytes: 16,384 two-byte characters are still graded.
         let at_limit = "é".repeat(MAX_QUOTE_CHARS);
-        let graded = verify_quote(&root, &connection, &sha, Some(2), &at_limit).unwrap();
+        let graded = verify_quote(&root, &connection, &sha, Some(2), &at_limit, None).unwrap();
         assert_eq!(graded["grade"], "none");
         let over = "word ".repeat(MAX_QUOTE_CHARS / 5 + 1);
         for page in [Some(2), None] {
-            let error = verify_quote(&root, &connection, &sha, page, &over).unwrap_err();
+            let error = verify_quote(&root, &connection, &sha, page, &over, None).unwrap_err();
             assert!(
                 error.to_string().contains("over 16,384 characters"),
                 "{error}"
@@ -1885,11 +1981,11 @@ mod tests {
     fn a_quotation_over_2048_words_is_refused_before_grading() {
         let (root, connection, sha) = quote_fixture();
         let at_limit = "word ".repeat(MAX_QUOTE_WORDS);
-        let graded = verify_quote(&root, &connection, &sha, Some(2), &at_limit).unwrap();
+        let graded = verify_quote(&root, &connection, &sha, Some(2), &at_limit, None).unwrap();
         assert_eq!(graded["grade"], "none");
         let over = "word ".repeat(MAX_QUOTE_WORDS + 1);
         for page in [Some(2), None] {
-            let error = verify_quote(&root, &connection, &sha, page, &over).unwrap_err();
+            let error = verify_quote(&root, &connection, &sha, page, &over, None).unwrap_err();
             assert!(error.to_string().contains("over 2,048 words"), "{error}");
         }
     }
@@ -1918,7 +2014,7 @@ mod tests {
     #[test]
     fn only_exact_matches_on_a_named_native_page_are_verified() {
         let (root, connection, sha) = quote_fixture();
-        let verify_quote = |page, quote| verify_quote(&root, &connection, &sha, page, quote);
+        let verify_quote = |page, quote| verify_quote(&root, &connection, &sha, page, quote, None);
         let quote = "fabricated lease liability";
         let exact = verify_quote(Some(2), quote).unwrap();
         assert_eq!(exact["grade"], "exact");
@@ -1956,7 +2052,7 @@ mod tests {
     fn a_missing_or_replaced_source_pdf_is_never_verified() {
         let (root, connection, sha) = quote_fixture();
         let checked =
-            || verify_quote(&root, &connection, &sha, Some(2), "lease liability").unwrap();
+            || verify_quote(&root, &connection, &sha, Some(2), "lease liability", None).unwrap();
         assert_eq!(checked()["verified"], true);
         let source = root.join("source/sample.pdf");
         fs::write(&source, b"Replaced fabricated bytes").unwrap();
@@ -1989,7 +2085,8 @@ mod tests {
             )
             .unwrap();
         fs::write(root.join("source/sample.pdf"), b"Replaced fabricated bytes").unwrap();
-        let checked = verify_quote(&root, &connection, &sha, Some(2), "lease liability").unwrap();
+        let checked =
+            verify_quote(&root, &connection, &sha, Some(2), "lease liability", None).unwrap();
         assert_eq!(checked["verified"], false);
         assert_eq!(
             checked["unverified_reasons"],
@@ -2026,10 +2123,10 @@ mod tests {
         assert_eq!(found["results"][0]["pdf_page"], 1);
         assert_eq!(found["results"][0]["sources"][0]["filename"], "sample.pdf");
         assert_eq!(
-            page(&connection, &sha, 1).unwrap()["text"],
+            page(&connection, &sha, 1, None).unwrap()["text"],
             "A lease liability is measured here"
         );
-        assert!(page(&connection, &sha, 2).is_err());
+        assert!(page(&connection, &sha, 2, None).is_err());
         assert!(search(&connection, "   ", &QueryOptions::default()).is_err());
         assert!(search(&connection, "\"", &QueryOptions::default()).is_err());
     }
@@ -2052,7 +2149,7 @@ mod tests {
         (root, connection, sha)
     }
     fn lookup_35(root: &Path, connection: &Connection, sha: &str) -> Result<Value> {
-        paragraph(root, connection, sha, "35", None)
+        paragraph(root, connection, sha, "35", None, None)
     }
     /// Stores the paragraphs and document facts of what was inserted so far, as `build` does.
     fn store_paragraphs(connection: &Connection) {
@@ -2146,7 +2243,7 @@ mod tests {
             params![sha, second, hash(second.as_bytes())]).unwrap();
         store_paragraphs(&connection);
         fs::write(root.join("source/sample.pdf"), b"Replaced fabricated bytes").unwrap();
-        let result = paragraph(&root, &connection, &sha, "35", None).unwrap();
+        let result = paragraph(&root, &connection, &sha, "35", None, None).unwrap();
         assert_eq!(result["candidates"][0]["fragments"][1]["text"], "--");
         assert_eq!(result["status"], "needs_review");
         assert_eq!(result["second_reader"]["status"], "source_changed");
@@ -2167,7 +2264,7 @@ mod tests {
             "documents":[{"sha256":sha,"page_count":1,"pages_sha256":hash(pages.as_bytes())}],
             "failures":[]});
         fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
-        let lookup = || paragraph(&root, &connection, &sha, "35", None).unwrap();
+        let lookup = || paragraph(&root, &connection, &sha, "35", None, None).unwrap();
         assert_eq!(lookup()["status"], "found");
         let source = root.join("source/sample.pdf");
         fs::write(&source, b"Replaced fabricated bytes").unwrap();
@@ -2366,7 +2463,8 @@ mod tests {
                 &connection,
                 &"b".repeat(64),
                 "35",
-                None
+                None,
+                None,
             )
             .unwrap()["status"],
             "ambiguous"

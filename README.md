@@ -114,7 +114,7 @@ A stemmed search finds candidates; its results carry `stemmed` and `stem_boundar
 
 `--paragraphs` ranks stored paragraphs instead of pages, with or without `--stem`. Each result names its `paragraph` label, its reading-order `ordinal` in the PDF and the physical page of its anchor; look the label up with `paragraph` before relying on it. Every query word must fall within one paragraph, so a page search can find a requirement whose words span 2 paragraphs where a paragraph search does not. `--paragraphs` needs an index with the paragraph table (schema 3); rebuild an older index as above to add it.
 
-`--as-at YYYY-MM-DD` (and MCP `as_at` on `search_aasb_pages` and `list_aasb_documents`) evaluates each hit's or document's catalogue period metadata against that fixed date and attaches `superseded` (`true` when `status` is `superseded`, `false` for `current` or `not_yet_effective`, and `null` when the source states no readable period or rows disagree) alongside `validity` (carrying static `superseded_by` links at `applies_before` on schema 4 indexes regardless of `as_at`) and `as_at_boundary`. It restates catalogue period text and preserves uncertainty where the source is silent; it does not decide reporting-period applicability.
+`--as-at YYYY-MM-DD` (and MCP `as_at` on `search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote` and `read_aasb_page`) evaluates the document's catalogue period metadata against that fixed date and attaches `superseded` (`true` when `status` is `superseded`, `false` for `current` or `not_yet_effective` and `null` when the source states no readable period or rows disagree) alongside `validity` (carrying static `superseded_by` links at `applies_before` on schema 4 indexes regardless of `as_at`) and `as_at_boundary`. It restates catalogue period text and preserves uncertainty where the source is silent; it does not decide reporting-period applicability.
 
 ### Choose a standard and PDF version
 
@@ -160,7 +160,7 @@ Where extraction puts a deleted paragraph's marker and the next label on one lin
 
 Some PDFs set a paragraph number where extraction loses it: in a margin it drops, as in AASB S2 (September 2024) paragraphs 22 and 29, or in a column of bare labels it gives before the text, as in AASB S2 (December 2025) B20 to B31. When the snapshot has a second reading, `build` places such a label where that reading prints it before a paragraph. The label must start no line, sentence or table row on the extracted page and appear once at a line start in the reading's page, followed there by a capital. Its first 6 words after it must occur exactly once on the extracted page at a paragraph start: the page's first line, a line after a blank line, heading, footer, bare label or line ending in `.`, `!`, `?` or `:`, a sentence end inside a line, or closing bold. It must also continue the current label series by at most 2 numbers, or open a lettered series at 1 (as `B1` after `105`), so a page-foot footnote whose number was lost does not anchor. Where 2 labels would start at one place, neither is placed. The bare label lines it replaces are skipped. The candidate always needs review, with the reason that the second reader placed its label, and the second reader does not then confirm it.
 
-`paragraph SNAPSHOT SHA256 LABEL --context N` also returns up to N (1 to 5) neighbouring paragraphs on each side of every candidate, in reading order, under the candidate's `context` (`before`, `after` and its own `ordinal`). Each side stops where the label series changes or restarts, so context does not run from the main text into an appendix or into reproduced text later in the PDF. Neighbours carry the same spans, hashes and review flags as a lookup, but the second reader does not check them: look one up to confirm it. A condition in an adjacent paragraph then arrives with the paragraph that depends on it.
+`paragraph SNAPSHOT SHA256 LABEL [--context N] [--as-at YYYY-MM-DD]` supports optional `--context N` (returning up to N, 1 to 5, neighbouring paragraphs on each side of every candidate in reading order under the candidate's `context`: `before`, `after` and its own `ordinal`) and optional `--as-at YYYY-MM-DD` (attaching dated supersession fields `superseded`, `validity` and `as_at_boundary`). Each side stops where the label series changes or restarts, so context does not run from the main text into an appendix or into reproduced text later in the PDF. Neighbours carry the same spans, hashes and review flags as a lookup, but the second reader does not check them: look one up to confirm it. A condition in an adjacent paragraph then arrives with the paragraph that depends on it.
 
 `build` stores every anchored paragraph with the candidate lookup reports for it, so lookups read the table instead of re-scanning pages. `verify` re-derives every document's paragraphs from its indexed pages and fails if any stored column differs; an index built before the current anchoring fails and needs a rebuild. An index without the table (schema 1 or 2) still answers `paragraph` from its pages and refuses `--context`. On the `2026-10-15` sources the table holds 26,405 paragraphs. When it was added it held 26,051 and the index grew from 43 MB to 125 MB; 1,950 sampled labels returned identical output from the table and from the pages.
 
@@ -176,7 +176,7 @@ On the `2026-10-15` snapshot with the 21 November catalogue correction, the buil
 
 An index before schema 4 omits these fields. From schema 4, `verify` also re-derives the citations from the indexed pages and the facts from `catalogue.json`, and fails if either differs.
 
-`page SNAPSHOT SHA256 PAGE` returns a full extracted page.
+`page SNAPSHOT SHA256 PAGE [--as-at YYYY-MM-DD]` returns a full extracted page, with optional dated supersession fields.
 
 ### AASB S2 disclosure checklist
 
@@ -191,7 +191,7 @@ An index before schema 4 omits these fields. From schema 4, `verify` also re-der
 & .\target\release\aasb-corpus.exe verify-quote $snapshot $version 'quoted words'
 ```
 
-`verify-quote SNAPSHOT SHA256 [PAGE] QUOTE` grades a case-sensitive quotation of up to 16,384 characters and 2,048 words against the indexed page text; a longer one is refused before any page is read. An indexed page over 4,096 words (the 2026-10-15 snapshot's longest has 1,071) is refused rather than graded:
+`verify-quote SNAPSHOT SHA256 [PAGE] QUOTE [--as-at YYYY-MM-DD]` grades a case-sensitive quotation of up to 16,384 characters and 2,048 words against the indexed page text (with optional dated supersession fields); a longer one is refused before any page is read. An indexed page over 4,096 words (the 2026-10-15 snapshot's longest has 1,071) is refused rather than graded:
 
 - `exact`: the quotation's bytes appear unchanged in the page text.
 - `normalised`: it matches only under the tax corpus's Unicode compatibility rules or after collapsing whitespace.
