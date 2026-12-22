@@ -1,3 +1,23 @@
+# v0.4.1
+
+Rebuild in a new snapshot directory to correct paragraph boundaries. Keep the old index for citations and run `verify` on the new one. The source PDFs and page text stay unchanged.
+
+Regenerate S2 checklists before using `gap-check`. The corrected boundaries change some requirement IDs and page references. Check each existing answer against the new list.
+
+Quotation checks now require complete words at both ends. For example, `recognise` no longer matches inside `derecognise`. The `verify-quote` command prints the same JSON fields and exits 1 for grade `none`. If you use a script, keep the JSON from that exit and check `verified` before quoting.
+
+In AASB S2, paragraph 22 stops before the deletion marker, B26 to B28 exclude following headings and B31 continues onto the next page. Aus37.2 ends at the repeal in the December 2025 compilation.
+
+In AASB 136, IE82 retains the amounts through the table total. Check the columns against the printed page. A passage ending with an introduction now asks you to check for a missing list, table or diagram. In AASB 2026-2, instructions 6, 55 and 58 no longer run into the preceding text.
+
+Lookups now recognise labels such as `39AA` and `AusCFAus136.1`. The index separates more footnotes and amendment instructions from the numbered text. It preserves sentences that continue across pages even when the extraction marks them as headings.
+
+In AASB 1, 7 and 132, a deleted range can start above a table and end in its first row. The preceding paragraph now stops before the range.
+
+Where a passage introduces a flowchart, the index can retain the words without the arrows. A review flag directs readers to the printed layout before they follow a branch.
+
+The index checks longer openings when the first 6 words repeat. In 4 editions each of AASB 10 and AASB 15, it separates C4B from C4C and Aus8.3 from Aus8.4. If a longer opening still matches twice, it leaves the label unresolved. Recovered labels still need review and repeated labels remain ambiguous.
+
 # v0.4.0
 
 `paragraph`, `page` and `verify-quote` (plus the `get_aasb_paragraph`, `get_aasb_page` and `verify_aasb_quote` MCP tools) now accept `--as-at YYYY-MM-DD` / `as_at`, matching `search` and `catalogue` by evaluating catalogue `applies_to_periods_text` metadata and attaching `superseded`, `validity` and `as_at_boundary` (#91).

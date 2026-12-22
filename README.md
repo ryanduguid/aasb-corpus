@@ -36,15 +36,15 @@ Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attach
 
 ### Download a release binary
 
-With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download, check and unpack the archive for your platform; for 0.4.0 on Linux x86_64:
+With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download and verify the archive for your platform. These commands install v0.4.1 on Linux x86_64.
 
 ```sh
-gh release download v0.4.0 --repo ryanduguid/aasb-corpus \
-  --pattern 'aasb-corpus-0.4.0-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
+gh release download v0.4.1 --repo ryanduguid/aasb-corpus \
+  --pattern 'aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify aasb-corpus-0.4.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz \
   --repo ryanduguid/aasb-corpus --signer-repo ryanduguid/release-policy
-tar -xzf aasb-corpus-0.4.0-x86_64-unknown-linux-musl.tar.gz aasb-corpus
+tar -xzf aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz aasb-corpus
 ```
 
 The provenance is signed by a release workflow in `ryanduguid/release-policy`, so `--repo` alone fails; `--signer-repo` names it. Windows archives are `.zip` files holding `aasb-corpus.exe`. Move the executable to a directory on your `PATH`.
@@ -84,6 +84,34 @@ Point an MCP client at the snapshot directory:
 
 ## Current local snapshot
 
+To apply the paragraph fixes in v0.4.1, copy `source/`, `extracted/`,
+`catalogue.json` and any `second-reader/` folder to a new snapshot directory.
+Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory>`.
+Keep the earlier index with its citations. The page text and source hashes stay
+the same, but a paragraph can now start or end at a different column.
+
+The 23 December 2026 rebuild contains 33,777 paragraphs from 190
+documents and 7,643 pages. Its `index_sha256` is
+`f298162c6688766f58b7ef55e4eda793864cbc5eba9e6ecd16e603eea04cf93e`.
+It uses the same 15 October sources and 21 November catalogue as the
+22 December index. The rebuild date does not extend the capture.
+
+In the September 2024 AASB S2, paragraph 22 on page 11 ends before the
+deletion marker for 23. The label also occurs on page 32. Paragraph 29 on
+pages 13 and 14 still needs review.
+
+In the December 2025 compilation, use pages 22 to 24 for B20 to B31.
+B26 to B28 exclude the following headings and B31 continues onto page 24.
+Appendix D repeats the labels on pages 39 to 41. The tool returns
+`ambiguous` for all 12 labels so you can select the passage by page.
+
+Regenerate S2 checklists before checking a gap analysis against this index.
+The September 2024 edition lists 39 entries and the December 2025 compilation
+lists 41. Both flag 23 for review. Read page 39 of the first edition and
+page 41 of the second for disclosure wording outside those entries.
+
+### Earlier v0.4.0 index and search results
+
 The 22 December 2026 rebuild used v0.4.0, the 15 October sources and second
 reading, and the corrected 21 November catalogue. It passed `verify` with
 190 documents, 7,643 pages, 3 pages flagged for review, no empty pages and
@@ -91,10 +119,11 @@ reading, and the corrected 21 November catalogue. It passed `verify` with
 `189ff1acfadf98f1346e93b8dece4cdec0f39253370a21fa21c3cab77b0b2084`.
 The rebuild date describes the index. It does not extend the source capture.
 
-All 14 previously missing AASB S2 labels now return candidates. In the
-September 2024 original, paragraph 22 is `ambiguous` and 29 is `needs_review`.
-In the December 2025 compilation, B20 to B30 are `needs_review` and B31 is
-`ambiguous`. Check the PDF before relying on any of these candidates.
+All 14 previously missing AASB S2 labels returned candidates in v0.4.0.
+In the September 2024 original, paragraph 22 was `ambiguous` and 29 was
+`needs_review`. In the December 2025 compilation, B20 to B30 were
+`needs_review` and B31 was `ambiguous`. Check the PDF before relying on
+any of these candidates.
 
 The 31 reference questions located all 87 paragraph versions. Of these,
 66 were `found`, 15 were `needs_review` and 6 were `ambiguous`.
@@ -162,7 +191,7 @@ Filters apply before ranking and pagination. Combining a standard with a differe
 & .\target\release\aasb-corpus.exe paragraph $snapshot $version '26'
 ```
 
-Supply an exact PDF hash and a label such as `35`, `B19`, `Aus25.1` or `BC1`. Request the parent paragraph for lettered subparagraphs such as `35(a)`; its conditions remain in the returned text.
+Supply an exact PDF hash and the printed label, such as `35`, `B19`, `Aus25.1`, `BC1`, `39AA` or `AusCFAus136.1`. For a lettered clause such as `35(a)`, request `35`. The parent paragraph includes its conditions.
 
 The result retains document metadata and candidate fragments with physical PDF pages, one-based inclusive line spans, page-text hashes, native/OCR provenance and review flags. Each fragment is an unchanged slice of the indexed page. Continuations can span multiple pages; recognised page footers are excluded. Recognised `Corresponding AASB Standard` footnotes are returned separately from the paragraph text.
 
@@ -178,9 +207,17 @@ Once `second-reader/` exists, its manifest must have the supported schema and re
 
 Only treat `found` as a located source span; the accounting conclusion remains separate. Lookup excludes recognised contents and copyright notice pages, whose numbered clauses are not paragraphs, and numbered footnotes at a page foot: a bare number that follows neither of the last 2 anchored labels and is below any plain number amongst them, after a paragraph anchored on the same page and not after a heading, with only wrapped text, higher footnote numbers, footers and running headers after it on the page. An underlined label after it, as an amending standard inserts, means it is a paragraph. It bounds output to 20 candidates and withholds candidate text above 64 KiB whilst preserving page references; `search --paragraphs` still matches that text. Unsupported layouts require reading the cited PDF pages. No general PDF-layout accuracy is claimed.
 
-Where extraction puts a deleted paragraph's marker and the next label on one line, as in `C1 [Deleted by the AASB] AusC1.1 …`, each label anchors at its own position. A fragment that starts or ends inside a line carries a one-based `start_column` or inclusive `end_column` in characters. A label that starts inside a line after a sentence end anchors there too when it follows the current label in sequence, the text after it starts with a capital or a deleted marker, the line is not a table row, and the label appears at no other line or sentence start in the PDF. Lines skipped as page-foot footnotes do not count as starts. A sentence end may also carry a footnote marker or closing bold before its space, as in `entity.¹** 2 This`; a label after one anchors only when nothing else in the PDF starts with it, and it does not count against a label after a plain full stop, which reproduced text can repeat after bold. A label alone in the first cell of a table row, as in `|4|Climate-related risks …|||`, anchors when it follows the current label, the next cell starts with a capital or a deleted marker, and the label starts no line, sentence or other row in the PDF; a row holding only the label and its text is not flagged as a table. Any other following label inside a line, such as one that reproduced text repeats, is not anchored; the candidate holding it carries a review reason instead.
+An inline paragraph can start after a deletion or omission marker, or after a sentence when the next label follows in sequence. The fragment records a one-based `start_column` or inclusive `end_column` in characters where a line splits. A deleted range ends the previous paragraph without creating separate entries for the endpoints. A compilation number before a compilation date does not start a paragraph.
 
-Some PDFs set a paragraph number where extraction loses it: in a margin it drops, as in AASB S2 (September 2024) paragraphs 22 and 29, or in a column of bare labels it gives before the text, as in AASB S2 (December 2025) B20 to B31. When the snapshot has a second reading, `build` places such a label where that reading prints it before a paragraph. The label must start no line, sentence or table row on the extracted page and appear once at a line start in the reading's page, followed there by a capital. Its first 6 words after it must occur exactly once on the extracted page at a paragraph start: the page's first line, a line after a blank line, heading, footer, bare label or line ending in `.`, `!`, `?` or `:`, a sentence end inside a line, or closing bold. It must also continue the current label series by at most 2 numbers, or open a lettered series at 1 (as `B1` after `105`), so a page-foot footnote whose number was lost does not anchor. Where 2 labels would start at one place, neither is placed. The bare label lines it replaces are skipped. The candidate always needs review, with the reason that the second reader placed its label, and the second reader does not then confirm it.
+An inline label normally needs a unique start in the PDF. If an appendix repeats it, an explicit deletion or a single line in the second reading with the same label and first 6 words on that page can still locate it. Repeated labels remain ambiguous. Footnote numbers at the page foot do not count. A label after closing bold or a footnote marker must also be unique across table rows unless the second reading or deletion confirms it. A table row can start a paragraph if its first cell contains the next label, the next cell starts with a capital or a deletion marker and the label has no other start. Rows containing only a label and its text count as paragraphs. Other tables need review.
+
+Extraction can lose a margin number or place a column of numbers above their paragraphs. If the second reading shows a unique opening for a missing label, `build` looks for its first 6 words on the same page. For a repeated opening it tries 12 words and then 24, allowing for spaces inserted within words. It rejects unresolved ties and competing labels at the same position.
+
+Recovery normally follows the numbering within 2 places or starts a lettered series at 1. A gap needs further evidence, such as a printed deletion range, an amendment instruction or a pair of detached numbers in the same order as their text. A lettered example can restart at 1 when both 1 and 2 have matching openings. **Always check a recovered label against the PDF.**
+
+An entry that consists of a repeal or deletion marker ends there. Amendments can quote other paragraphs and repeat a number later in the same PDF. Check the edition, page and surrounding instructions before using a passage.
+
+Bold or italic headings can share a line with the previous sentence. The index excludes an inline title only if it occupies separate lines and appears once on that page in the second reading. A running section name can also split an unfinished sentence across pages. Check the cited pages whenever the layout leaves a boundary uncertain.
 
 `paragraph SNAPSHOT SHA256 LABEL [--context N] [--as-at YYYY-MM-DD]` supports optional `--context N` (returning up to N, 1 to 5, neighbouring paragraphs on each side of every candidate in reading order under the candidate's `context`: `before`, `after` and its own `ordinal`) and optional `--as-at YYYY-MM-DD` (attaching dated supersession fields `superseded`, `validity` and `as_at_boundary`). Each side stops where the label series changes or restarts, so context does not run from the main text into an appendix or into reproduced text later in the PDF. Neighbours carry the same spans, hashes and review flags as a lookup, but the second reader does not check them: look one up to confirm it. A condition in an adjacent paragraph then arrives with the paragraph that depends on it.
 
@@ -219,6 +256,13 @@ An index before schema 4 omits these fields. From schema 4, `verify` also re-der
 - `normalised`: it matches only under the tax corpus's Unicode compatibility rules or after collapsing whitespace.
 - `partial`: at least 4 consecutive quotation words match. `matched_words`, `quote_words` and the one-based `first_matched_word` describe the longest run.
 - `none`: no grade above applies.
+
+At each end of an exact or normalised quotation, a word must match in full.
+Letters, numbers, combining marks and underscores belong to the word.
+For example, `recognise` cannot match inside `derecognise`.
+
+The command prints JSON and exits 1 for `none` and 0 for a located passage.
+Check `verified` before using the passage as a quotation.
 
 `verified` is true only for an `exact` grade on the named physical page of the selected PDF, where that page is native text without review flags and every source file recorded for the PDF still has its hash. The result binds it to `document_sha256`, `pdf_page`, `page_text_sha256` and `version_metadata`; the page text is rehashed against the index first. `unverified_reasons` lists each unmet condition, including each missing or replaced source PDF file by name. `matches` repeats `verified` for existing callers; before graded checking it also accepted normalised matches.
 
