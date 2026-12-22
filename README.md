@@ -84,6 +84,28 @@ Point an MCP client at the snapshot directory:
 
 ## Current local snapshot
 
+The 22 December 2026 rebuild used v0.4.0, the 15 October sources and second
+reading, and the corrected 21 November catalogue. It passed `verify` with
+190 documents, 7,643 pages, 3 pages flagged for review, no empty pages and
+31,175 paragraphs. Its `index_sha256` is
+`189ff1acfadf98f1346e93b8dece4cdec0f39253370a21fa21c3cab77b0b2084`.
+The rebuild date describes the index. It does not extend the source capture.
+
+All 14 previously missing AASB S2 labels now return candidates. In the
+September 2024 original, paragraph 22 is `ambiguous` and 29 is `needs_review`.
+In the December 2025 compilation, B20 to B30 are `needs_review` and B31 is
+`ambiguous`. Check the PDF before relying on any of these candidates.
+
+The 31 reference questions located all 87 paragraph versions. Of these,
+66 were `found`, 15 were `needs_review` and 6 were `ambiguous`.
+
+| Search | Top 5 of 87 | Top 20 of 87 |
+| --- | ---: | ---: |
+| Pages, exact | 57 | 67 |
+| Pages, stemmed | 81 | 85 |
+| Paragraphs, exact | 49 | 52 |
+| Paragraphs, stemmed | 68 | 79 |
+
 Example snapshot: `<snapshot-dir>` (for example, `2026-10-15-metadata-2026-11-21-schema-4`, built from the 15 October 2026 sources with the 21 November catalogue correction at schema 4 on 24 November 2026). Earlier indexes stay in `2026-10-15` and `2026-10-15-metadata-2026-11-21` so citations keep their digests; `2026-10-15-schema-4` rebuilds the original catalogue.
 
 The snapshot preserves `source/`, its download manifest and `catalogue.json`. Extraction produces `extracted/<PDF SHA-256>/pages.jsonl` and `document.md`, plus an extraction manifest. Exact duplicate source files share one extraction; all original filename and URL aliases remain in the index. All source pages, including copyright notices and compilation information, remain in the extracted documents.
