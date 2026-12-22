@@ -90,9 +90,11 @@ Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory
 Keep the earlier index with its citations. The page text and source hashes stay
 the same, but a paragraph can now start or end at a different column.
 
-The corrected 22 December 2026 index contains 31,789 paragraphs from 190
+The 23 December 2026 rebuild contains 33,756 paragraphs from 190
 documents and 7,643 pages. Its `index_sha256` is
-`2cd1f31d12da2b09ea6dd13f845a1e59daf1df5112cd09758b04b5a7715508f6`.
+`45149743fecba20b740b6938499793730a1e447c011bf318abf498998121d655`.
+It uses the same 15 October sources and 21 November catalogue as the
+22 December index. The rebuild date does not extend the capture.
 
 In the September 2024 AASB S2, paragraph 22 on page 11 ends before the
 deletion marker for 23. The label also occurs on page 32. Paragraph 29 on
@@ -184,7 +186,7 @@ Filters apply before ranking and pagination. Combining a standard with a differe
 & .\target\release\aasb-corpus.exe paragraph $snapshot $version '26'
 ```
 
-Supply an exact PDF hash and a label such as `35`, `B19`, `Aus25.1` or `BC1`. Request the parent paragraph for lettered subparagraphs such as `35(a)`; its conditions remain in the returned text.
+Supply an exact PDF hash and the printed label, such as `35`, `B19`, `Aus25.1`, `BC1`, `39AA` or `AusCFAus136.1`. For a lettered clause such as `35(a)`, request `35`. The parent paragraph includes its conditions.
 
 The result retains document metadata and candidate fragments with physical PDF pages, one-based inclusive line spans, page-text hashes, native/OCR provenance and review flags. Each fragment is an unchanged slice of the indexed page. Continuations can span multiple pages; recognised page footers are excluded. Recognised `Corresponding AASB Standard` footnotes are returned separately from the paragraph text.
 
@@ -204,7 +206,11 @@ An inline paragraph can start after a deletion or omission marker, or after a se
 
 An inline label normally needs a unique start in the PDF. If an appendix repeats it, an explicit deletion or a single line in the second reading with the same label and first 6 words on that page can still locate it. Repeated labels remain ambiguous. Footnote numbers at the page foot do not count. A label after closing bold or a footnote marker must also be unique across table rows unless the second reading or deletion confirms it. A table row can start a paragraph if its first cell contains the next label, the next cell starts with a capital or a deletion marker and the label has no other start. Rows containing only a label and its text count as paragraphs. Other tables need review.
 
-Extraction can drop a label in the margin or move a column of labels above their paragraphs. When a label occurs once at a line start in the second reading and has no start in the extracted page, `build` looks for its first 6 words at a plausible paragraph start. If several starts match, it tries 12 words and then 24. It rejects unresolved ties and competing labels at the same position. Only a jump of up to 2 numbers in the current series or a new lettered series at 1 qualifies. A lettered example can restart at 1 when both 1 and 2 have matching openings. Recovered labels always require review.
+Extraction can lose a margin number or place a column of numbers above their paragraphs. If the second reading shows a unique opening for a missing label, `build` looks for its first 6 words on the same page. For a repeated opening it tries 12 words and then 24, allowing for spaces inserted within words. It rejects unresolved ties and competing labels at the same position.
+
+Recovery normally follows the numbering within 2 places or starts a lettered series at 1. A gap needs further evidence, such as a printed deletion range, an amendment instruction or a pair of detached numbers in the same order as their text. A lettered example can restart at 1 when both 1 and 2 have matching openings. **Always check a recovered label against the PDF.**
+
+An entry that consists of a repeal or deletion marker ends there. Amendments can quote other paragraphs and repeat a number later in the same PDF. Check the edition, page and surrounding instructions before using a passage.
 
 Bold or italic headings can share a line with the previous sentence. The index excludes an inline title only if it occupies separate lines and appears once on that page in the second reading. A running section name can also split an unfinished sentence across pages. Check the cited pages whenever the layout leaves a boundary uncertain.
 

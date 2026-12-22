@@ -2,7 +2,11 @@
 
 Rebuild in a new snapshot directory to correct paragraph boundaries. Keep the old index for citations and run `verify` on the new one. The source PDFs and page text stay unchanged.
 
-In AASB S2, paragraph 22 stops before the deletion marker, B26 to B28 exclude following headings and B31 continues onto the next page. The index also separates deleted ranges, checks longer openings when the first 6 words repeat and reuses the same second reading across both passes. Recovered labels still need review and repeated labels remain ambiguous.
+In AASB S2, paragraph 22 stops before the deletion marker, B26 to B28 exclude following headings and B31 continues onto the next page. Aus37.2 ends at the repeal in the December 2025 compilation.
+
+Lookups now recognise labels such as `39AA` and `AusCFAus136.1`. The index separates more footnotes and amendment instructions from the numbered text. It preserves sentences that continue across pages even when the extraction marks them as headings.
+
+The index checks longer openings when the first 6 words repeat and reuses the same second reading across both passes. Recovered labels still need review and repeated labels remain ambiguous.
 
 # v0.4.0
 
