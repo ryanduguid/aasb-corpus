@@ -1807,7 +1807,8 @@ fn following(
         text.match_indices("] ").find_map(|(at, _)| {
             let next = &text[at + 2..];
             let label = label_at(next)?;
-            (follows(current, label) && confirms_start(page, label, next)).then_some(at + 2)
+            // After a reference allow one word split by the second reader.
+            (follows(current, label) && confirms_opening(page, label, next, true)).then_some(at + 2)
         })
     });
     let single = sentence_labels(text)
@@ -2013,6 +2014,10 @@ fn appears_later_in_series(
 /// A later appendix can reuse the number of an inline paragraph. Require one
 /// start on this physical page with the same label and opening words.
 fn confirms_start(reading: &str, label: &str, text: &str) -> bool {
+    confirms_opening(reading, label, text, false)
+}
+
+fn confirms_opening(reading: &str, label: &str, text: &str, after_reference: bool) -> bool {
     let lines: Vec<_> = reading.lines().collect();
     let mut matches = lines
         .iter()
@@ -2032,7 +2037,30 @@ fn confirms_start(reading: &str, label: &str, text: &str) -> bool {
     // Both label parsers have already isolated this exact prefix.
     let start = line.len() - plain_start(line).len() + label.len();
     let words = first_words(&[plain_start(text)], 0, label.len(), RECOVERY_WORDS);
-    words.len() == RECOVERY_WORDS && first_words(&lines, index, start, RECOVERY_WORDS) == words
+    if words.len() != RECOVERY_WORDS {
+        return false;
+    }
+    if first_words(&lines, index, start, RECOVERY_WORDS) == words {
+        return true;
+    }
+    // Never consume the next line's label or join two numbers. Require the
+    // entire opening, including the one split word, on this printed line.
+    if !after_reference {
+        return false;
+    }
+    let pieces = first_words(&[line], 0, start, RECOVERY_WORDS + 1);
+    if pieces.len() != RECOVERY_WORDS + 1 {
+        return false;
+    }
+    words
+        .iter()
+        .zip(&pieces)
+        .position(|(a, b)| a != b)
+        .is_some_and(|i| {
+            words[i].chars().all(char::is_alphabetic)
+                && words[i].strip_prefix(&pieces[i]) == Some(pieces[i + 1].as_str())
+                && words[i + 1..] == pieces[i + 2..]
+        })
 }
 
 struct PageTail<'a, 'b, 'c> {
@@ -4652,6 +4680,51 @@ might use.
         assert_eq!(index(&pages, Some(&off))[0].text, text);
         let unrelated = [page(1, &format!("2 Example. [Reference] {next}"))];
         assert_eq!(index(&unrelated, Some(&reading)).len(), 1);
+    }
+
+    #[test]
+    fn a_split_word_cannot_absorb_the_next_label_or_join_numbers() {
+        let text = "28 Because reporting requirements apply from 2029 onward.";
+        for printed in [
+            "28 Because reporting requirements apply from 20\n29 A separate requirement.",
+            "28 Because reporting requirements apply from 20 29 onward.",
+        ] {
+            let line = format!("27 Earlier. [Reference] {text}");
+            assert_eq!(
+                following(&line, "27", &HashMap::new(), Some(printed), &[]),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_word_must_match_at_the_printed_opening_after_a_reference() {
+        let first = "27 Earlier statement. [Reference 1]";
+        let second =
+            "28 Because paragraph 12 requires comparative amounts, provide both. [Reference 2]";
+        let third = "29 Present each item with equal prominence.";
+        let text = format!("{first} {second} {third}");
+        let pages = [page(1, &text)];
+        let printed = second.replace("paragraph", "par agraph");
+        let reading = [format!("{first}\n{printed}\n{third}")];
+        assert!(!confirms_start(&reading[0], "28", second));
+        let found = index(&pages, Some(&reading));
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].text, first);
+        assert_eq!(found[1].text, second);
+        assert_eq!(found[2].text, third);
+        for other in [
+            printed.replace("requires", "re quires"),
+            printed.replace("par agraph", "par\nagraph"),
+            printed.replace("Because", "Also Because"),
+            printed.replace("par agraph", "par unrelated agraph"),
+            printed.replace("12 requires", "12requires"),
+            printed.replace("amounts", "amountsX"),
+            format!("{printed}\n{printed}"),
+        ] {
+            let reading = [format!("{first}\n{other}\n{third}")];
+            assert_eq!(index(&pages, Some(&reading))[0].text, text, "{other}");
+        }
     }
 
     #[test]
