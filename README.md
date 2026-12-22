@@ -90,9 +90,9 @@ Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory
 Keep the earlier index with its citations. The page text and source hashes stay
 the same, but a paragraph can now start or end at a different column.
 
-The 23 December 2026 rebuild contains 33,756 paragraphs from 190
+The 23 December 2026 rebuild contains 33,777 paragraphs from 190
 documents and 7,643 pages. Its `index_sha256` is
-`45149743fecba20b740b6938499793730a1e447c011bf318abf498998121d655`.
+`f298162c6688766f58b7ef55e4eda793864cbc5eba9e6ecd16e603eea04cf93e`.
 It uses the same 15 October sources and 21 November catalogue as the
 22 December index. The rebuild date does not extend the capture.
 
@@ -104,6 +104,11 @@ In the December 2025 compilation, use pages 22 to 24 for B20 to B31.
 B26 to B28 exclude the following headings and B31 continues onto page 24.
 Appendix D repeats the labels on pages 39 to 41. The tool returns
 `ambiguous` for all 12 labels so you can select the passage by page.
+
+Regenerate S2 checklists before checking a gap analysis against this index.
+The September 2024 edition lists 39 entries and the December 2025 compilation
+lists 41. Both flag 23 for review. Read page 39 of the first edition and
+page 41 of the second for disclosure wording outside those entries.
 
 ### Earlier v0.4.0 index and search results
 

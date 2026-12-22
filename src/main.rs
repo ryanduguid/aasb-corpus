@@ -1951,6 +1951,7 @@ mod tests {
             "exact"
         );
         assert_eq!(grade("net net", "xnet net net"), "exact");
+        assert_eq!(grade("oﬃce", "The (office)."), "normalised");
         assert_eq!(grade("é é", "ré é é"), "exact");
         assert_eq!(grade("(a", "(ab (a)"), "exact");
         assert_eq!(grade("(a)", "12(a)ii"), "exact");

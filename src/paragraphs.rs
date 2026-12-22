@@ -1199,22 +1199,35 @@ fn marked_title(text: &str) -> bool {
 /// How many of a paragraph's first words must match to place a recovered label.
 const RECOVERY_WORDS: usize = 6;
 
+fn opening_chars<'a>(
+    lines: &'a [&str],
+    index: usize,
+    at: usize,
+) -> impl Iterator<Item = char> + 'a {
+    let rest = std::iter::once(&lines[index][at..]).chain(lines[index + 1..].iter().copied());
+    rest.flat_map(|line| {
+        line.split("</u>")
+            .flat_map(|part| part.split("<u>"))
+            .flat_map(str::chars)
+            .nfkc()
+            .chain([' '])
+    })
+}
+
+/// Compare the same number of normalised characters even if a word was split.
+fn matches_opening(lines: &[&str], index: usize, at: usize, prefix: &str) -> bool {
+    let mut chars = opening_chars(lines, index, at).filter(|c| c.is_alphanumeric());
+    prefix.chars().all(|c| chars.next() == Some(c))
+}
+
 /// Read a bounded number of words from a byte offset, continuing across line breaks.
 fn first_words(lines: &[&str], index: usize, at: usize, count: usize) -> Vec<String> {
     let mut words = Vec::with_capacity(count);
     if count == 0 {
         return words;
     }
-    let rest = std::iter::once(&lines[index][at..]).chain(lines[index + 1..].iter().copied());
     let mut word = String::new();
-    // Stop normalising at the requested word, even on a long unwrapped page.
-    for c in rest.flat_map(|line| {
-        line.split("</u>")
-            .flat_map(|part| part.split("<u>"))
-            .flat_map(str::chars)
-            .nfkc()
-            .chain([' '])
-    }) {
+    for c in opening_chars(lines, index, at) {
         if c.is_alphanumeric() {
             word.push(c);
         } else if !word.is_empty() {
@@ -1400,34 +1413,39 @@ fn unique_opening(
     if words.len() < RECOVERY_WORDS {
         return None;
     }
-    let mut matches = starts.iter().filter(|(_, _, start)| *start == words);
-    let (line, at, _) = matches.next()?;
-    if matches.next().is_none() {
-        return Some((*line, *at));
+    let detached = || {
+        let label = reading[index][..after].trim();
+        valid_label(label) && texts.contains(&label)
+    };
+    if let Some((line, at, _)) = starts.iter().find(|(_, _, start)| *start == words) {
+        let prefix = words.concat();
+        if !starts.iter().any(|(other, offset, _)| {
+            (other, offset) != (line, at) && matches_opening(texts, *other, *offset, &prefix)
+        }) {
+            return Some((*line, *at));
+        }
+    } else if !detached() {
+        return None;
     }
     let rest = &reading[index..];
     let limit = rest[1..]
         .iter()
         .position(|s| label_at(s).is_some())
         .map_or(rest.len(), |next| next + 1);
-    for count in [2 * RECOVERY_WORDS, 4 * RECOVERY_WORDS] {
+    for count in [2 * RECOVERY_WORDS, 4 * RECOVERY_WORDS, 8 * RECOVERY_WORDS] {
         let long = first_words(&rest[..limit], 0, after, count);
         if long.len() != count {
             return None;
         }
-        // The other reading can split the last word of a long shared title.
-        // Keep the six whole opening words and compare the longer prefix
-        // without spaces. A shared prefix must still match only once.
+        // Compare the longer prefix without spaces. Require a unique match.
         let prefix = long.concat();
-        let mut exact = starts.iter().filter(|(line, at, start)| {
-            *start == words
-                && first_words(texts, *line, *at, count)
-                    .concat()
-                    .starts_with(&prefix)
-        });
-        let (line, at, _) = exact.next()?;
+        let mut exact = starts
+            .iter()
+            .filter(|(line, at, _)| matches_opening(texts, *line, *at, &prefix));
+        let (line, at, start) = exact.next()?;
         if exact.next().is_none() {
-            return Some((*line, *at));
+            // A split in the winning opening needs its own detached label.
+            return (*start == words || detached()).then_some((*line, *at));
         }
     }
     None
@@ -1479,11 +1497,9 @@ fn column_opening(
     if words.len() < RECOVERY_WORDS || prefix.chars().count() < 32 {
         return None;
     }
-    let mut matches = starts.iter().filter(|(line, at, _)| {
-        first_words(texts, *line, *at, 24)
-            .concat()
-            .starts_with(&prefix)
-    });
+    let mut matches = starts
+        .iter()
+        .filter(|(line, at, _)| matches_opening(texts, *line, *at, &prefix));
     let (line, at, _) = matches.next()?;
     matches.next().is_none().then_some((*line, *at))
 }
@@ -2381,6 +2397,32 @@ fn amount_table(
     None
 }
 
+/// A deleted range can start above a table and finish in its first row.
+fn starts_deleted_table(label: &str, lines: &[Line<'_>]) -> bool {
+    let Some(first) = lines[0].text.strip_suffix('–') else {
+        return false;
+    };
+    if !valid_label(first) || !follows(label, first) {
+        return false;
+    }
+    let Some(row) = lines[1..].iter().find(|line| !line.text.trim().is_empty()) else {
+        return false;
+    };
+    let Some((last, marker)) = row
+        .text
+        .strip_prefix('|')
+        .and_then(|s| s.strip_suffix('|'))
+        .and_then(|s| s.split_once('|'))
+    else {
+        return false;
+    };
+    row.page.page == lines[0].page.page
+        && OMISSIONS.contains(&marker)
+        && valid_label(last)
+        && same_series(first, last)
+        && parts(first) < parts(last)
+}
+
 fn candidate_end(
     lines: &[Line<'_>],
     label: &str,
@@ -2395,7 +2437,9 @@ fn candidate_end(
     if !next.is_some_and(|(i, next_label)| !lines[*i].repeated && follows(label, next_label)) {
         reasons.push("No adjacent numbered paragraph confirms the ending.");
     }
-    let section = |i: usize| section_heading(&lines[start..i], &lines[i]);
+    let section = |i: usize| {
+        section_heading(&lines[start..i], &lines[i]) || starts_deleted_table(label, &lines[i..end])
+    };
     let mut interior = start + 1..end;
     if let Some(index) = interior.find(|i| !lines[*i].skip && section(*i)) {
         if interior.any(|i| !lines[i].skip && !lines[i].text.trim().is_empty() && !section(i)) {
@@ -2405,6 +2449,34 @@ fn candidate_end(
             + amount_table(&lines[start..index], &lines[index..end], reasons).unwrap_or_default();
     }
     end
+}
+
+/// A complete sentence can introduce a diagram whose branches lose their layout.
+fn introduction_warning(text: &str) -> Option<&'static str> {
+    if text
+        .trim_end_matches('*')
+        .trim_end_matches("</u>")
+        .ends_with(':')
+    {
+        return Some(
+            "The passage ends with an introduction. Check the page for a list, table or diagram.",
+        );
+    }
+    if !text.contains("flow") && !text.contains("diagram") {
+        return None;
+    }
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        "following flowchart",
+        "following flow chart",
+        "following diagram",
+        "diagram below",
+    ]
+    .iter()
+    .any(|lead| words.contains(lead))
+    .then_some(
+        "This passage introduces a diagram. Check the printed layout before following a branch.",
+    )
 }
 
 /// The candidate `lookup` reports and the text a paragraph search matches, which an
@@ -2442,15 +2514,7 @@ fn candidate(
         .map(|f| f["text"].as_str().map_or(0, str::len))
         .sum();
     let search = joined(&fragments);
-    if search
-        .trim_end_matches('*')
-        .trim_end_matches("</u>")
-        .ends_with(':')
-    {
-        reasons.push(
-            "The passage ends with an introduction. Check the page for a list, table or diagram.",
-        );
-    }
+    reasons.extend(introduction_warning(&search));
     if bytes > 65_536 {
         reasons.push("The candidate exceeds 64 KiB; read the cited pages for its text.");
         for fragment in fragments.iter_mut().chain(&mut footnotes) {
@@ -4263,6 +4327,72 @@ might use.
     }
 
     #[test]
+    fn headings_distinguish_blank_lines_from_wrapped_references() {
+        for (text, expected) in [
+            ("3 Applies.\n\nParagraph 4 is amended.", true),
+            ("3 See paragraph\n\n## 4 of the Standard", false),
+            ("3 Applies.\n\n## 4 Other provisions", true),
+        ] {
+            let pages = [page(1, text)];
+            let mut lines = page_lines(&pages, None);
+            let (last, prior) = lines.split_last_mut().unwrap();
+            last.anchor = None;
+            assert_eq!(section_heading(prior, last), expected, "{text}");
+        }
+        let pages = [page(1, "3 First."), page(2, "\n## Further rules.")];
+        let mut lines = page_lines(&pages, None);
+        let (last, prior) = lines.split_last_mut().unwrap();
+        assert!(section_heading(prior, last));
+    }
+
+    #[test]
+    fn an_editorial_footnote_needs_an_amendment_context() {
+        let intro = "A footnote is added to explain the calculation.";
+        let pages = [page(1, &format!("1 Body.\n{intro}\n2 Later."))];
+        let mut lines = page_lines(&pages, None);
+        assert!(!section_heading(&lines[..1], &lines[1]));
+        lines[0].amendment = true;
+        assert!(section_heading(&lines[..1], &lines[1]));
+        assert!(!section_heading(&lines[..1], &lines[2]));
+    }
+
+    #[test]
+    fn a_deleted_range_can_finish_in_the_first_table_row() {
+        for (label, range, end) in [("3", "4–", "7A"), ("8C", "8D–", "8E")] {
+            let first = format!("{label} End here.");
+            let text = format!("{first}\n{range}\n\n|{end}|[Deleted by the AASB]|\n|---|---|");
+            let result = index(&[page(1, &text)], None);
+            assert_eq!(result[0].text, first);
+            assert_eq!(result[0].candidate["needs_review"], true);
+        }
+        for extra in [
+            "4–",
+            "4–\n|7|New text|",
+            "4–\n|7|[Deleted]|Note|",
+            "4–\n|7|[Deleted]||",
+            "4–\n|B7|[Deleted]|",
+            "4–\n|3|[Deleted]|",
+            "4–\n|7|[Deleted]",
+            "4–\n|7|",
+            "4–\nother text",
+            "4–\n|x|[Deleted]|",
+            "8–\n|9|[Deleted]|",
+            "x–\n|7|[Deleted]|",
+        ] {
+            let text = format!("3 End here.\n{extra}");
+            assert_eq!(index(&[page(1, &text)], None)[0].text, text);
+        }
+        for next in ["|4|[Deleted]|", "7 [Deleted]"] {
+            let text = format!("3 End here.\n4–\n{next}");
+            let entries = index(&[page(1, &text)], None);
+            assert_eq!(entries[0].text, "3 End here.\n4–");
+            assert_eq!(entries[1].text, next);
+        }
+        let pages = [page(1, "3 End here.\n4–"), page(2, "|7|[Deleted]|")];
+        assert!(index(&pages, None)[0].text.ends_with("|7|[Deleted]|"));
+    }
+
+    #[test]
     fn table_cells_cannot_split_a_paragraph_at_a_deleted_range() {
         for table in [
             "| Cell. 2–3 [Deleted] 4 Next. |",
@@ -4454,6 +4584,36 @@ might use.
     }
 
     #[test]
+    fn diagram_branches_are_searchable_but_require_the_printed_layout() {
+        for lead in [
+            "The following flowchart",
+            "The following\nflowchart",
+            "The following flow\tchart",
+            "The diagram  below",
+            "The following flow chart",
+            "The following diagram",
+            "The diagram below",
+        ] {
+            let text = format!("BC4 {lead} shows the choices.\nApprove?\nYes No");
+            let pages = [page(1, &format!("{text}\nBC5 Later."))];
+            let result = index(&pages, None);
+            assert_eq!(result[0].text, text);
+            assert_eq!(result[0].candidate["needs_review"], true);
+            assert!(
+                result[0].candidate["review_reasons"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("printed layout")
+            );
+        }
+        let pages = [page(
+            1,
+            "BC4 The previous diagram shows both choices.\nBC5 Later.",
+        )];
+        assert_eq!(lookup(&pages, "BC4").unwrap()["status"], "found");
+    }
+
+    #[test]
     fn a_list_lead_does_not_turn_running_text_into_a_caption() {
         let pages = [page(
             1,
@@ -4508,6 +4668,32 @@ might use.
         assert!(!marked_title("<u>in the table (paragraph 2)</u>"));
         assert!(!marked_title("<u>Amounts in the table</u>"));
         assert!(!marked_title("<u>See also (paragraph 2).</u>"));
+    }
+
+    #[test]
+    fn wrapped_titles_need_balanced_emphasis_on_the_same_page() {
+        for title in [
+            "**Opening words**",
+            "**Opening words",
+            "Opening words**",
+            "**A *closed* sentence.**",
+            "**Title; and**\n**lower case**",
+        ] {
+            let text = format!("BC1 Earlier.\n{title}\n# Part two");
+            let plain = title.replace('*', "");
+            let pages = [page(1, &text)];
+            let mut lines = page_lines(&pages, None);
+            let (last, prior) = lines.split_last_mut().unwrap();
+            wrapped_heading(prior, last, &format!("{plain}\nPart two"));
+            assert_eq!(prior[1].text, title.lines().next().unwrap());
+            assert!(!prior.last().unwrap().skip);
+        }
+        let start = "BC1 Earlier.\n**Issue of *A Guide***";
+        let pages = [page(1, start), page(2, "# Part two")];
+        let mut lines = page_lines(&pages, None);
+        let (last, prior) = lines.split_last_mut().unwrap();
+        wrapped_heading(prior, last, "Issue of A Guide\nPart two");
+        assert_eq!(prior[1].text, "**Issue of *A Guide***");
     }
 
     #[test]
@@ -4682,6 +4868,43 @@ might use.
     }
 
     #[test]
+    fn diagram_labels_need_a_complete_sentence_and_adjacent_successor() {
+        for (end, caption, next) in [
+            ("", "X", "IE2"),
+            (".", "X", "IE3"),
+            (".", "X Y Z", "IE2"),
+            (".", "Entity a", "IE2"),
+        ] {
+            let first = format!("IE1 First sentence{end}");
+            let text = format!("{first}\n{caption}\n## Entities\n{next} Later.");
+            let reader = [format!("{first}\n{next} Later.\nEntities\n{caption}")];
+            assert!(
+                index(&[page(1, &text)], Some(&reader))[0]
+                    .text
+                    .ends_with(caption)
+            );
+        }
+        let pages = [page(1, "IE1 First.\nX\n## Entities")];
+        let other = page(2, "Other.");
+        for detached in 0..=3 {
+            let mut lines = page_lines(&pages, None);
+            if detached == 3 {
+                lines[1].anchor = Some("X");
+            } else {
+                lines[detached].page = &other;
+            }
+            let (prior, rest) = lines.split_at_mut(2);
+            trim_diagram_label(
+                prior,
+                &rest[0],
+                "IE1 First.\nIE2 Later.\nEntities\nX",
+                Some("IE2 Later."),
+            );
+            assert!(!prior[1].skip);
+        }
+    }
+
+    #[test]
     fn diagram_labels_move_after_the_successor_in_the_independent_reading() {
         let first = "IE1 X owns an interest in Entity A and Entity B.";
         let next = "IE2 Further details.";
@@ -4721,6 +4944,36 @@ might use.
             let found = index(&[page(1, &text)], Some(&reading));
             assert!(found.iter().any(|p| p.label == "1"));
             assert!(found.iter().any(|p| p.label == "2"));
+        }
+    }
+
+    #[test]
+    fn a_table_cell_needs_six_words_and_no_existing_anchor() {
+        let rest = "with enough words to confirm the continuation.";
+        let notes = "Notes on tables and examples.";
+        for (start, skip, anchor, restored) in [
+            ("BC8 Five words open this", false, None, false),
+            ("BC8 Six words open this sentence", true, None, false),
+            (
+                "BC8 Six words open this sentence",
+                false,
+                Some("BC7"),
+                false,
+            ),
+            ("BC8 Six words open this sentence", false, None, true),
+        ] {
+            let text = format!(
+                "BC7 Earlier.<sup>1</sup><sup>2</sup>\n|{start}|Heading|\n{rest}\n1 {notes} 2 More details.\n## BASIS FOR CONCLUSIONS"
+            );
+            let printed =
+                format!("BC7 Earlier.\nHeading\n{start}\n{rest}\n \n1 {notes}\n2 More details.");
+            let pages = [page(1, &text)];
+            let mut lines = page_lines(&pages, None);
+            lines[1].skip = skip;
+            lines[1].anchor = anchor;
+            restore_table_tail(&mut lines, &printed);
+            assert_eq!(lines[1].anchor, if restored { Some("BC8") } else { anchor });
+            assert_eq!(lines[1].text == start, restored);
         }
     }
 
@@ -5073,6 +5326,64 @@ might use.
     }
 
     #[test]
+    fn a_split_word_cannot_break_an_otherwise_identical_tie() {
+        for repeats in [0, 1, 3, 6] {
+            let shared = "Shared words appear before the account calculation ".repeat(repeats)
+                + "reviewed under the";
+            let a = format!("{shared} Ultra sound final condition applies.");
+            let b = format!("{shared} Ultrasound final condition applies.");
+            let lines = [a.as_str(), b.as_str()];
+            let starts = paragraph_starts(&lines);
+            for reading in lines {
+                assert_eq!(unique_opening(&lines, &starts, &[reading], 0, 0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_match_cannot_authorise_a_different_split_opening() {
+        let a = "A fabricated finan cial statement contains unrelated instructions for the next reporting period.";
+        let b = "A fabricated financial statement contains specific disclosures for the following reporting period.";
+        let reader = "B1 A fabricated finan cial statement contains specific disclosures for the following reporting period.";
+        let lines = [a, b];
+        assert_eq!(
+            unique_opening(&lines, &paragraph_starts(&lines), &[reader], 0, 2),
+            None
+        );
+        let marked = ["B1", a, b];
+        assert_eq!(
+            unique_opening(&marked, &paragraph_starts(&marked), &[reader], 0, 2),
+            Some((2, 0))
+        );
+    }
+
+    #[test]
+    fn detached_labels_can_share_the_first_twenty_seven_words() {
+        let common = "Shared text before the opening citation ".repeat(4) + "refers to section";
+        let ending = " after the printed date".repeat(6);
+        let a = format!("{common} 7{ending}.");
+        let b = format!("{common} 19{ending}.");
+        let lines = ["C4B", "C4C", &a, &b];
+        let starts = paragraph_starts(&lines);
+        let reading = [format!("C4B {a}"), format!("C4C {b}")];
+        let text = [reading[0].as_str(), reading[1].as_str()];
+        assert_eq!(unique_opening(&lines, &starts, &text, 0, 3), Some((2, 0)));
+        assert_eq!(unique_opening(&lines, &starts, &text, 1, 3), Some((3, 0)));
+        let split = format!("C4C {}", b.replacen("opening", "open ing", 1));
+        assert_eq!(
+            unique_opening(&lines, &starts, &[&split], 0, 3),
+            Some((3, 0))
+        );
+        let no_label = ["C4B", "C4D", &a, &b];
+        assert_eq!(unique_opening(&no_label, &starts, &[&split], 0, 3), None);
+        let same = ["C4B", "C4C", &a, &a];
+        assert_eq!(
+            unique_opening(&same, &paragraph_starts(&same), &text, 0, 3),
+            None
+        );
+    }
+
+    #[test]
     fn ambiguous_openings_and_bold_body_text_stay_intact() {
         let repeated = "These fabricated words start both passages in exactly the same way today.";
         let page = page(1, &format!("B2\n{repeated}\n\n{repeated}"));
@@ -5380,6 +5691,51 @@ might use.
         let spans = index(&[page(1, &raw)], Some(&reading));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].text, format!("{body}<sup>1</sup>."));
+    }
+
+    #[test]
+    fn an_unruled_note_ignores_skipped_lines_and_keeps_a_different_link() {
+        let lead = "7 The passage ends in the";
+        let note = "18 These six words complete the note.";
+        let pages = [page(1, &format!("{lead} {note}\n## A title\nSkipped text"))];
+        let mut lines = page_lines(&pages, None);
+        lines[2].skip = true;
+        trim_unruled_note(&mut lines, note);
+        assert_eq!(lines[0].text, lead);
+
+        let title = "The complete guide to a fabricated transaction";
+        for (domain, remove) in [("example.org", true), ("example.com", false)] {
+            let text = format!("7 Earlier.\n*{title}*\nPublisher, [https://example.org]");
+            let pages = [page(1, &text)];
+            let mut lines = page_lines(&pages, None);
+            trim_unruled_note(&mut lines, &format!("8 Publisher {title} https://{domain}"));
+            assert_eq!((lines[1].skip, lines[2].skip), (remove, remove));
+        }
+    }
+
+    #[test]
+    fn footnote_numbers_and_body_lengths_have_independent_limits() {
+        for (number, body, removed) in [
+            ("18", "These six words complete the note.", true),
+            ("123", "These six words complete the note.", false),
+            ("18", "These five words stay here.", false),
+        ] {
+            let text = format!("7 The passage ends in the {number} {body}");
+            let pages = [page(1, &text)];
+            let mut lines = page_lines(&pages, None);
+            trim_unruled_note(
+                &mut lines,
+                &format!("{number} {body}\n## AASB 99-compiled STANDARD"),
+            );
+            assert_eq!(
+                lines[0].text,
+                if removed {
+                    "7 The passage ends in the"
+                } else {
+                    &text
+                }
+            );
+        }
     }
 
     #[test]
@@ -5731,6 +6087,13 @@ This is a fabricated footnote the reader numbers."
 
     #[test]
     fn a_split_must_advance_past_the_complete_marker() {
+        let cited = "3 A clause. [See paragraph 8] 4 The next paragraph begins with this sentence.";
+        let printed =
+            "3 A clause. [See paragraph 8]\n4 The next paragraph begins with this sentence.";
+        assert_eq!(
+            following(cited, "3", &HashMap::new(), Some(printed), &[]),
+            cited.find("4 The")
+        );
         let text = "AusCF1   [Deleted]    AusCF2 Next.";
         let tail = PageTail {
             reading: None,
