@@ -1075,12 +1075,12 @@ fn second_reading(
     )))
 }
 
-fn aliases_metadata(connection: &Connection, sha: &str) -> Result<(String, String)> {
+fn aliases_metadata(connection: &Connection, sha: &str) -> Result<(String, String, u32)> {
     valid_sha(sha)?;
     let attempt = connection.query_row(
-        "SELECT aliases,metadata FROM documents WHERE sha256=?1",
+        "SELECT aliases,metadata,page_count FROM documents WHERE sha256=?1",
         [sha],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     );
     attempt.map_err(Into::into)
 }
@@ -1232,16 +1232,11 @@ fn paragraph(
     context: Option<i64>,
     as_at: Option<&str>,
 ) -> Result<Value> {
-    let (aliases, metadata) = aliases_metadata(connection, sha)?;
+    let (aliases, metadata, page_count) = aliases_metadata(connection, sha)?;
     paragraphs::check_label(label)?;
     if context.is_some() {
         require_paragraph_table(connection)?;
     }
-    let page_count: u32 = connection.query_row(
-        "SELECT page_count FROM documents WHERE sha256=?1",
-        [sha],
-        |r| r.get(0),
-    )?;
     let (mut result, ordinals) = candidates(connection, sha, label)?;
     let sources: Value = serde_json::from_str(&aliases)?;
     // A reading of replaced or removed source bytes cannot confirm the indexed text.
@@ -1421,7 +1416,7 @@ fn verify_quote(
     if literal(quote).split_whitespace().count() > MAX_QUOTE_WORDS {
         return Err("a quotation over 2,048 words is not graded; quote a shorter passage".into());
     }
-    let (aliases, metadata) = aliases_metadata(connection, sha)?;
+    let (aliases, metadata, _) = aliases_metadata(connection, sha)?;
     let mut pages = graded_pages(connection, sha, number, quote)?;
     let best = pages.iter().map(grade_rank).max().unwrap_or_default();
     let mut result = if number.is_some() {
