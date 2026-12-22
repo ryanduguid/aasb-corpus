@@ -667,13 +667,13 @@ fn trim_displaced_note(lines: &mut [Line<'_>], reading: &str) {
     marker.anchor = None;
 }
 
-/// Look for the printed note's superscript in the preceding body.
-fn has_note_mark(lines: &[Line<'_>], number: &str) -> bool {
-    let mark: String = number
+const NOTE_DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+
+fn note_mark(number: &str) -> String {
+    number
         .bytes()
-        .map(|b| ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][usize::from(b - b'0')])
-        .collect();
-    lines.iter().any(|l| l.text.contains(&mark))
+        .map(|b| NOTE_DIGITS[usize::from(b - b'0')])
+        .collect()
 }
 
 /// Without a visible rule, require a number attached to a wrapped sentence,
@@ -706,7 +706,10 @@ fn trim_unruled_note(lines: &mut [Line<'_>], reading: &str) {
         {
             last.text = prefix;
         } else if last.anchor.is_none()
-            && (!body.starts_with(char::is_whitespace) || has_note_mark(prior, number))
+            && (!body.starts_with(char::is_whitespace) || {
+                let mark = note_mark(number);
+                prior.iter().any(|line| line.text.contains(&mark))
+            })
             && note_words(last.text) == note
         {
             last.skip = true;
@@ -1730,12 +1733,54 @@ fn not_text(lines: &[&str], index: usize, recovered: &[(usize, usize, &str)]) ->
                 .is_some_and(|s| neighbour(s) && follows(bare, s)))
 }
 
+fn numbered_instruction(next: &str, label: &str) -> bool {
+    let Some((number, body)) = next.split_once(' ') else {
+        return false;
+    };
+    number == label
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && (amendment_instruction(body)
+            || body.starts_with("A heading is added ")
+            || (body.starts_with("The paragraph references ")
+                && body
+                    .split(". ")
+                    .next()
+                    .is_some_and(|s| s.contains(" are amended "))))
+}
+
+/// A printed instruction can resume a numbered series after a quotation.
+/// Reject note markers and require an adjacent instruction, not just a number.
+fn resumes_instruction(next: &str, label: &str, reading: Option<&str>, lines: &[&str]) -> bool {
+    if !numbered_instruction(next, label) {
+        return false;
+    }
+    let mark = note_mark(label);
+    let html = format!("<sup>{label}</sup>");
+    let marked = |line: &str| {
+        line.contains(&html) || line.split(|c| !NOTE_DIGITS.contains(&c)).any(|n| n == mark)
+    };
+    lines.split_last().is_some_and(|(line, prior)| {
+        line.strip_suffix(next)
+            .is_some_and(|prefix| !marked(prefix))
+            && !prior.iter().any(|line| marked(line))
+    }) && reading.is_some_and(|page| {
+        confirms_start(page, label, next)
+            && page.lines().any(|line| {
+                label_at(line).is_some_and(|other| {
+                    numbered_instruction(line, other)
+                        && (follows(label, other) || follows(other, label))
+                })
+            })
+    })
+}
+
 /// The byte offset in `text` of the first sentence label that follows `current` and anchors.
 fn following(
     text: &str,
     current: &str,
     occurrences: &HashMap<&str, Starts>,
     reading: Option<&str>,
+    lines: &[&str],
 ) -> Option<usize> {
     if text.trim_start().starts_with('|') || text.contains("<table") {
         return None;
@@ -1757,6 +1802,9 @@ fn following(
                 return reading.is_some_and(|page| confirms_start(page, inner, &text[*at..]));
             }
             if !follows(current, inner) {
+                if *plain && resumes_instruction(&text[*at..], inner, reading, lines) {
+                    return true;
+                }
                 // An amendment can skip a letter within the same number.
                 // Require the printed opening, even for a unique inline label.
                 let suffix = |c: char| c.is_ascii_uppercase();
@@ -2109,7 +2157,15 @@ impl<'a> PageTail<'a, '_, '_> {
                 })
             });
         after_deleted_marker(rest)
-            .or_else(|| following(rest, cur?, self.occurrences, self.reading))
+            .or_else(|| {
+                following(
+                    rest,
+                    cur?,
+                    self.occurrences,
+                    self.reading,
+                    &self.texts[..=index],
+                )
+            })
             .into_iter()
             .chain(excerpt)
             .chain(
@@ -2175,6 +2231,7 @@ fn append_line_parts<'a>(
             recovered: anchor.is_none() && restored.is_some(),
             amendment: tail.deleted
                 || text.starts_with("<s>")
+                || (start > 0 && anchor.is_some_and(|label| numbered_instruction(text, label)))
                 || matches!(&full[..start], "... " | "… "),
             repeated: start > 0
                 && anchor
@@ -2280,19 +2337,61 @@ fn complete_omission(label: &str, line: &str) -> bool {
     })
 }
 
-/// The candidate `lookup` reports and the text a paragraph search matches, which an
-/// oversized candidate keeps although its output withholds it.
-fn candidate(
+/// Extraction can mark every row of an illustrative table as a heading. Keep
+/// the rows only from repeated currency units through a printed total.
+fn amount_table(
+    previous: &[Line<'_>],
+    rows: &[Line<'_>],
+    reasons: &mut Vec<&'static str>,
+) -> Option<usize> {
+    let units = rows[0].text.strip_prefix("## CU ")?;
+    if units.split(' ').any(|unit| unit != "CU") {
+        return None;
+    }
+    let last = previous
+        .iter()
+        .rposition(|line| !line.skip && !line.text.trim().is_empty())?;
+    let lead = previous[last].text;
+    if !lead.trim_end_matches('*').ends_with(':') && !introduced_caption(&previous[..last], lead) {
+        return None;
+    }
+    reasons.push("Currency columns follow the introduction. Check the rows and amounts in the printed table.");
+    let mut has_data = false;
+    for (i, line) in rows.iter().enumerate().skip(1) {
+        if line.skip || line.page.page != rows[0].page.page {
+            return None;
+        }
+        if line.text.is_empty() {
+            continue;
+        }
+        let (label, amounts) = line.text.strip_prefix("## ")?.split_once(' ')?;
+        let cells = amounts.trim_start_matches("<u>").trim_end_matches("</u>");
+        if !cells.ends_with(|c: char| c.is_ascii_digit())
+            || !cells
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b',' | b' '))
+        {
+            return None;
+        }
+        if label == "Total" {
+            return has_data.then_some(i + 1);
+        }
+        has_data = true;
+    }
+    None
+}
+
+fn candidate_end(
     lines: &[Line<'_>],
     label: &str,
     start: usize,
     next: Option<&(usize, &str)>,
-) -> (Value, String) {
+    reasons: &mut Vec<&'static str>,
+) -> usize {
     let mut end = next.map_or(lines.len(), |(index, _)| *index);
     if complete_omission(label, lines[start].text) {
         end = start + 1;
     }
-    let mut reasons = Vec::new();
     if !next.is_some_and(|(i, next_label)| !lines[*i].repeated && follows(label, next_label)) {
         reasons.push("No adjacent numbered paragraph confirms the ending.");
     }
@@ -2302,8 +2401,22 @@ fn candidate(
         if interior.any(|i| !lines[i].skip && !lines[i].text.trim().is_empty() && !section(i)) {
             reasons.push("A section heading interrupts text before the next paragraph anchor.");
         }
-        end = index;
+        end = index
+            + amount_table(&lines[start..index], &lines[index..end], reasons).unwrap_or_default();
     }
+    end
+}
+
+/// The candidate `lookup` reports and the text a paragraph search matches, which an
+/// oversized candidate keeps although its output withholds it.
+fn candidate(
+    lines: &[Line<'_>],
+    label: &str,
+    start: usize,
+    next: Option<&(usize, &str)>,
+) -> (Value, String) {
+    let mut reasons = Vec::new();
+    let end = candidate_end(lines, label, start, next, &mut reasons);
     let selected = &lines[start..end];
     reasons.extend(span_reasons(selected));
     if selected
@@ -2329,6 +2442,15 @@ fn candidate(
         .map(|f| f["text"].as_str().map_or(0, str::len))
         .sum();
     let search = joined(&fragments);
+    if search
+        .trim_end_matches('*')
+        .trim_end_matches("</u>")
+        .ends_with(':')
+    {
+        reasons.push(
+            "The passage ends with an introduction. Check the page for a list, table or diagram.",
+        );
+    }
     if bytes > 65_536 {
         reasons.push("The candidate exceeds 64 KiB; read the cited pages for its text.");
         for fragment in fragments.iter_mut().chain(&mut footnotes) {
@@ -2924,6 +3046,91 @@ mod tests {
         let spans = index(&pages, None);
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[1].text, "Aus136.2 [Deleted by the AASB]");
+    }
+
+    #[test]
+    fn a_pair_of_notes_cannot_restart_the_amendment_sequence() {
+        let note = "6 Paragraph SP1.5 is amended as follows:";
+        for (mark, neighbour) in [
+            ("⁶", "7 See the worked example for further detail."),
+            ("", "7 See the worked example for further detail."),
+            ("⁶", "7 Paragraph 14 is added for the new year."),
+            ("<sup>6</sup>", "7 Paragraph 14 is added for the new year."),
+            (
+                "⁶.\nThis continues",
+                "7 Paragraph 14 is added for the new year.",
+            ),
+            (
+                "<sup>6</sup>.\nThis continues",
+                "7 Paragraph 14 is added for the new year.",
+            ),
+        ] {
+            let first = format!("IG3 The example stops here{mark}.");
+            let pages = [page(1, &format!("{first} {note}"))];
+            let reading = format!("{first}\n{note}\n{neighbour}");
+            assert!(
+                index(&pages, Some(&[reading]))
+                    .iter()
+                    .all(|s| s.label != "6")
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_or_longer_note_marker_does_not_hide_an_instruction() {
+        for (earlier, later) in [("¹⁶", "⁶"), ("⁶⁰", "<sup>6</sup>"), ("", "⁶")] {
+            let first = format!("IG3 The example stops here{earlier}.");
+            let change = "6 Paragraph SP1.5 is amended as follows:";
+            let clause = format!("SP1.5 A new requirement applies to this example{later}.");
+            let last = "7 Paragraph 14 is added for the new year.";
+            let text = format!("{first} {change} {clause}\n{last}");
+            let reading = format!("{first}\n{change}\n{clause}\n{last}");
+            let found = index(&[page(1, &text)], Some(&[reading]));
+            assert_eq!(found[1].text, format!("{change} {clause}"));
+        }
+    }
+
+    #[test]
+    fn an_amendment_resumes_at_a_confirmed_number_and_keeps_its_quoted_clause() {
+        let first = "IG3 The example stops here.";
+        let change = "6 Paragraph SP1.5 is amended as follows:";
+        let clause = "SP1.5 A new requirement applies to this example.";
+        let later = "7 Paragraph 14 is added for the new year.";
+        let text = format!("{first} {change} {clause}\n{later}");
+        let pages = [page(1, &text)];
+        let reading = format!("{first}\n{change}\n{clause}\n{later}");
+        let found = index(&pages, Some(&[reading]));
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].text, first);
+        assert_eq!(found[1].text, format!("{change} {clause}"));
+        assert_eq!(found[1].candidate["needs_review"], true);
+        assert_eq!(found[2].text, later);
+        assert_eq!(index(&pages, None)[0].text, text.lines().next().unwrap());
+        for lead in [
+            "6 A heading is added above the following paragraph.",
+            "6 The paragraph references in the chart are amended to read as follows:",
+        ] {
+            let pages = [page(1, &format!("{first} {lead}\n{later}"))];
+            let reading = format!("{first}\n{lead}\n{later}");
+            assert_eq!(index(&pages, Some(&[reading]))[0].text, first);
+            let isolated = format!("{first}\n{lead}");
+            assert!(index(&pages, Some(&[isolated]))[0].text.ends_with(lead));
+        }
+        for lead in [
+            "6 Paragraph SP1.5 is relevant in these cases:",
+            "6 In paragraph 7, footnote SP1.5 is amended as follows:",
+            "IG6 Paragraph SP1.5 is added as follows:",
+            "6 The paragraph references are unchanged. Other paragraphs are amended below.",
+        ] {
+            let text = format!("{first} {lead}\n{later}");
+            let reading = format!("{first}\n{lead}\n{later}");
+            assert!(
+                index(&[page(1, &text)], Some(&[reading]))[0]
+                    .text
+                    .ends_with(lead)
+            );
+        }
+        assert!(!numbered_instruction("Heading", "6"));
     }
 
     #[test]
@@ -3991,7 +4198,7 @@ might use.
         let repeated = HashMap::from([("3", (2, 0, 0))]);
         for marker in ["[Deleted]", "[Deleted by the AASB]", "[Not included]"] {
             let text = format!("2 Done. 3 {marker}");
-            assert_eq!(following(&text, "2", &repeated, None), Some(8));
+            assert_eq!(following(&text, "2", &repeated, None, &[]), Some(8));
         }
         let opening = "B10 The first six words are identical.";
         let reading = format!("    {opening}");
@@ -4001,7 +4208,7 @@ might use.
         );
         assert_eq!(deleted_range("B10 Ordinary text."), None);
         assert_eq!(after_deleted_marker("B10 Ordinary text."), None);
-        assert_eq!(following(opening, "B10", &repeated, None), None);
+        assert_eq!(following(opening, "B10", &repeated, None, &[]), None);
         assert!(footer("## AASB 42 STANDARD"), "running imprint");
     }
 
@@ -4061,7 +4268,7 @@ might use.
             "| Cell. 2–3 [Deleted] 4 Next. |",
             "<table>Cell. 2–3 [Deleted] 4 Next.</table>",
         ] {
-            assert_eq!(following(table, "1", &HashMap::new(), None), None);
+            assert_eq!(following(table, "1", &HashMap::new(), None, &[]), None);
         }
     }
 
@@ -4186,6 +4393,64 @@ might use.
             assert!(index(&pages, Some(&reading))[0].text.ends_with(caption));
             assert!(index(&pages, None)[0].text.ends_with(caption));
         }
+    }
+
+    #[test]
+    fn an_introduced_currency_table_stops_at_its_total_and_requires_review() {
+        let first = "IE9 The figures are:\n\n*Carrying amounts*";
+        let table = "## CU CU\n\n## A 300\n\n## B 900 1,000\n\n## Total <u>1,200 1,000</u>";
+        let pages = [page(
+            1,
+            &format!("{first}\n\n{table}\n\n## Next example\nIE10 Later."),
+        )];
+        let result = index(&pages, None);
+        assert_eq!(result[0].text, format!("{first}\n\n{table}"));
+        assert_eq!(result[0].candidate["needs_review"], true);
+        assert_eq!(result[1].text, "IE10 Later.");
+        let plain = "IE9 The figures are:";
+        let pages = [page(1, &format!("{plain}\n{table}\nIE10 Later."))];
+        assert_eq!(index(&pages, None)[0].text, format!("{plain}\n{table}"));
+        for extra in [
+            "## CU CU\n## Assets 30",
+            "## CU CU\n## Policy\n## Total 30 10",
+            "## Example 20\n## Total 30 10",
+            "## CU CU\n## Total return",
+            "## CU Notes\n## A 20\n## Total 20",
+            "## CU CU\n## Total 20",
+            "## CU CU\n## A Note2\n## Total 20",
+            "## CU CU\n## A 25,\n## Total 25",
+        ] {
+            let pages = [page(1, &format!("{first}\n{extra}\nIE10 Later."))];
+            assert_eq!(index(&pages, None)[0].text, first);
+        }
+        let lead = "IE9 Unrelated sentence.";
+        let pages = [page(1, &format!("{lead}\n{table}\nIE10 Later."))];
+        assert_eq!(index(&pages, None)[0].text, lead);
+        let pages = [
+            page(1, &format!("{first}\n## CU CU\n## A 20")),
+            page(2, "## Total 20\nIE10 Later."),
+        ];
+        let interrupted = index(&pages, None);
+        assert_eq!(interrupted[0].text, first);
+        assert_eq!(interrupted[0].candidate["needs_review"], true);
+    }
+
+    #[test]
+    fn a_dangling_introduction_requires_review() {
+        let pages = [page(
+            1,
+            "BC4 The following diagram shows the outcomes:\nBC5 Later.",
+        )];
+        let result = lookup(&pages, "BC4").unwrap();
+        assert_eq!(result["status"], "needs_review");
+        assert!(
+            result["candidates"][0]["review_reasons"][0]
+                .as_str()
+                .unwrap()
+                .contains("diagram")
+        );
+        let complete = [page(1, "BC4 The figures are:\n(a) five.\nBC5 Later.")];
+        assert_eq!(lookup(&complete, "BC4").unwrap()["status"], "found");
     }
 
     #[test]
@@ -5485,7 +5750,10 @@ This is a fabricated footnote the reader numbers."
         assert_eq!(after_deleted_marker("AusCF1   [Deleted]"), None);
         assert_eq!(after_deleted_marker("AusCF1   [Deleted"), None);
         assert_eq!(deleted_range(text), None);
-        assert_eq!(following("Plain text.", "1", &HashMap::new(), None), None);
+        assert_eq!(
+            following("Plain text.", "1", &HashMap::new(), None, &[]),
+            None
+        );
     }
 
     #[test]

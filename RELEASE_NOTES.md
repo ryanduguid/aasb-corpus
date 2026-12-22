@@ -6,6 +6,8 @@ Quotation checks now require complete words at both ends. For example, `recognis
 
 In AASB S2, paragraph 22 stops before the deletion marker, B26 to B28 exclude following headings and B31 continues onto the next page. Aus37.2 ends at the repeal in the December 2025 compilation.
 
+In AASB 136, IE82 retains the amounts through the table total. Check the columns against the printed page. A passage ending with an introduction now asks you to check for a missing list, table or diagram. In AASB 2026-2, instructions 6, 55 and 58 no longer run into the preceding text.
+
 Lookups now recognise labels such as `39AA` and `AusCFAus136.1`. The index separates more footnotes and amendment instructions from the numbered text. It preserves sentences that continue across pages even when the extraction marks them as headings.
 
 The index checks longer openings when the first 6 words repeat and reuses the same second reading across both passes. Recovered labels still need review and repeated labels remain ambiguous.
