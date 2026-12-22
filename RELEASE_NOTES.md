@@ -14,6 +14,8 @@ Lookups now recognise labels such as `39AA` and `AusCFAus136.1`. The index separ
 
 In AASB 1, 7 and 132, a deleted range can start above a table and end in its first row. The preceding paragraph now stops before the range.
 
+After a bracketed reference, the second reading can split a word in the next paragraph. The index now separates paragraphs 27 to 30 in the March and December 2021 compilations of AASB 1060, paragraphs 3 and 4 in the June 2022 compilation of AASB 1054 and IE5 to IE7 in the December 2022 compilation of AASB 124.
+
 Where a passage introduces a flowchart, the index can retain the words without the arrows. A review flag directs readers to the printed layout before they follow a branch.
 
 The index checks longer openings when the first 6 words repeat. In 4 editions each of AASB 10 and AASB 15, it separates C4B from C4C and Aus8.3 from Aus8.4. If a longer opening still matches twice, it leaves the label unresolved. Recovered labels still need review and repeated labels remain ambiguous.

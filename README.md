@@ -90,9 +90,9 @@ Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory
 Keep the earlier index with its citations. The page text and source hashes stay
 the same, but a paragraph can now start or end at a different column.
 
-The 23 December 2026 rebuild contains 33,777 paragraphs from 190
+The 23 December 2026 rebuild contains 33,786 paragraphs from 190
 documents and 7,643 pages. Its `index_sha256` is
-`f298162c6688766f58b7ef55e4eda793864cbc5eba9e6ecd16e603eea04cf93e`.
+`2f48ed4c51753a587499b11d9215f8e7031b36d79f755ddfdb5b2c5d8ecbee0b`.
 It uses the same 15 October sources and 21 November catalogue as the
 22 December index. The rebuild date does not extend the capture.
 
