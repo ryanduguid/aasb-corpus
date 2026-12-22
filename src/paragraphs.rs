@@ -4678,6 +4678,9 @@ might use.
             "Opening words**",
             "**A *closed* sentence.**",
             "**Title; and**\n**lower case**",
+            "**Issue of A**\n**guide for readers",
+            "**Issue of A**\nguide for readers**",
+            "**Issue of A**\n**guide for readers.**",
         ] {
             let text = format!("BC1 Earlier.\n{title}\n# Part two");
             let plain = title.replace('*', "");
