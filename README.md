@@ -252,6 +252,13 @@ An index before schema 4 omits these fields. From schema 4, `verify` also re-der
 - `partial`: at least 4 consecutive quotation words match. `matched_words`, `quote_words` and the one-based `first_matched_word` describe the longest run.
 - `none`: no grade above applies.
 
+At each end of an exact or normalised quotation, a word must match in full.
+Letters, numbers, combining marks and underscores belong to the word.
+For example, `recognise` cannot match inside `derecognise`.
+
+The command prints JSON and exits 1 for `none` and 0 for a located passage.
+Check `verified` before using the passage as a quotation.
+
 `verified` is true only for an `exact` grade on the named physical page of the selected PDF, where that page is native text without review flags and every source file recorded for the PDF still has its hash. The result binds it to `document_sha256`, `pdf_page`, `page_text_sha256` and `version_metadata`; the page text is rehashed against the index first. `unverified_reasons` lists each unmet condition, including each missing or replaced source PDF file by name. `matches` repeats `verified` for existing callers; before graded checking it also accepted normalised matches.
 
 Without PAGE the command searches every page of the selected PDF and lists up to 20 pages with the strongest grade under `pages`, but `verified` stays false: run it again with a listed page to verify. Normalised and partial grades, OCR or review pages and searches without a page locate candidates for review. A verified match establishes textual fidelity, not accounting applicability.

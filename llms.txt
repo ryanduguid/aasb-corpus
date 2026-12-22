@@ -14,7 +14,8 @@ Audience: Australian accountants, auditors and tool builders who need citable pa
 - Builds a snapshot from local AASB PDFs, then indexes it in SQLite FTS5 with whole-page records, a paragraph table and schema 4 derived facts (`cited_by`, `reporting_tier`, `validity`). Existing AASB standards continue in force following External Reporting Australia's 1 December 2026 commencement (`C2026A00061`).
 - Commands: `build`, `stats`, `verify`, `checklist`, `gap-check`, `mcp`, `stale` and the 5 reading commands `catalogue`, `search`, `paragraph`, `page` and `verify-quote` (all 5 support `--as-at YYYY-MM-DD` dated supersession flags).
 - Serves 8 read-only MCP tools over stdio (`search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote`, `read_aasb_page`, `get_aasb_stats`, `list_aasb_s2_requirements`, `check_aasb_gap_analysis`; the 5 document-reading tools accept optional `as_at` `YYYY-MM-DD`); `build` and `verify` stay command line only.
-- Checks quotations against the indexed page text and reports whether a snapshot's sources may be behind the publisher (`stale`).
+- Checks quotations at word boundaries. `verify-quote` prints JSON and exits 1 for grade `none`. Check `verified` for a named page before quoting.
+- Reports whether a snapshot's sources may be behind the publisher (`stale`).
 
 ## What it does not do
 

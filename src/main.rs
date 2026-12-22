@@ -102,6 +102,32 @@ const MAX_QUOTE_WORDS: usize = 2_048;
 /// With `MAX_QUOTE_WORDS` it bounds one page's partial grading at about 8.4 million steps.
 const MAX_PAGE_WORDS: usize = 4_096;
 
+/// A word at either end of a quotation must be complete. Punctuation may
+/// abut text, for example a clause "(a)" in "12(a)ii".
+fn contains_quote(text: &str, quote: &str) -> bool {
+    let word = |c: char| {
+        c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+    };
+    let first = quote.chars().next().expect("nonblank quotation");
+    let left = word(first);
+    let right = quote.ends_with(word);
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(quote) {
+        let start = from + offset;
+        if !(left && text[..start].ends_with(word)
+            || right && text[start + quote.len()..].starts_with(word))
+        {
+            return true;
+        }
+        // A later valid match can overlap this one, as in "xnet net net".
+        from = start + first.len_utf8();
+        if left {
+            from = text.len() - text[from..].trim_start_matches(word).len();
+        }
+    }
+    false
+}
+
 /// Grades a quotation against one page, strongest first: `exact` bytes; `normalised` under
 /// the compatibility rules or after collapsing whitespace; `partial` for the longest run of
 /// consecutive quotation words; otherwise `none`. Comparison stays case-sensitive.
@@ -116,10 +142,10 @@ fn grade_quote(quote: &str, text: &str) -> Result<Value> {
     if page_words.len() > MAX_PAGE_WORDS {
         return Err("an indexed page over 4,096 words is not graded; rebuild the index".into());
     }
-    if text.contains(quote) {
+    if contains_quote(text, quote) {
         return Ok(json!({"grade":"exact"}));
     }
-    if norm_text.contains(&norm_quote)
+    if ((norm_text != text || norm_quote != quote) && contains_quote(&norm_text, &norm_quote))
         || page_words
             .windows(quote_words.len())
             .any(|window| window == quote_words)
@@ -1757,9 +1783,11 @@ fn main() {
                 "{}",
                 serde_json::to_string_pretty(&value).expect("JSON output")
             );
-            // Only `stale` exits non-zero with a result: 2 for a possibly stale source.
             if arguments[0] == "stale" {
                 std::process::exit(stale::exit_code(&value));
+            }
+            if arguments[0] == "verify-quote" && value["grade"] == "none" {
+                std::process::exit(1);
             }
         }
         Ok(None) => {}
@@ -1902,6 +1930,33 @@ mod tests {
         assert_eq!(grade("Deduct from", "You can deduct from income"), "none");
         assert!(grade_quote("  ", "text").is_err());
     }
+    #[test]
+    fn quoted_words_cannot_match_inside_a_different_word() {
+        for (quote, text) in [
+            ("recognise", "derecognise"),
+            ("recognise", "recognised"),
+            ("recognise", "érecognise"),
+            ("recognise", "recognise_1"),
+            ("9", "19"),
+            ("cafe", "cafe\u{301}"),
+            ("\u{301}", "e\u{301}"),
+            ("office", "backof\u{fb01}ce"),
+            ("oﬃce", "offices"),
+            ("recognise this", "derecognise  this"),
+        ] {
+            assert_eq!(grade(quote, text), "none", "{quote} in {text}");
+        }
+        assert_eq!(
+            grade("recognise", "derecognise, then (recognise)."),
+            "exact"
+        );
+        assert_eq!(grade("net net", "xnet net net"), "exact");
+        assert_eq!(grade("é é", "ré é é"), "exact");
+        assert_eq!(grade("(a", "(ab (a)"), "exact");
+        assert_eq!(grade("(a)", "12(a)ii"), "exact");
+        assert_eq!(grade("office", "backoffice (of\u{fb01}ce)"), "normalised");
+    }
+
     #[test]
     fn compatibility_matching_preserves_the_tax_corpus_contract() {
         assert_eq!(grade("40-1", "40\u{2011}1"), "normalised");

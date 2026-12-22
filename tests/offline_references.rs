@@ -507,6 +507,54 @@ fn mcp_lines(requests: &[Value]) -> String {
     requests.iter().map(|r| format!("{r}\n")).collect()
 }
 
+#[test]
+fn a_missing_quote_returns_json_and_a_nonzero_cli_status() {
+    let fixture = Fixture::with(&[("edge", "AASB 99", "example", "1 We derecognise the item.")]);
+    fixture.call("build", &[]);
+    let sha = hash(&source("edge"));
+    for page in [Some("1"), None] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aasb-corpus"))
+            .arg("verify-quote")
+            .arg(&fixture.0)
+            .arg(&sha)
+            .args(page)
+            .arg("recognise")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["grade"], "none");
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["matches"], false);
+        let mut args = json!({"document_sha256":sha,"quote":"recognise"});
+        if page.is_some() {
+            args["page"] = json!(1);
+        } else {
+            assert_eq!(result["located_page_count"], 0);
+        }
+        let (replies, stderr) = mcp(
+            &fixture.0,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_aasb_quote","arguments":args}}),
+            ],
+        );
+        assert!(stderr.is_empty());
+        assert_eq!(replies[0]["result"]["structuredContent"], result);
+    }
+    let located = fixture.call("verify-quote", &[&sha, "derecognise"]);
+    assert_eq!(located["grade"], "exact");
+    assert_eq!(located["verified"], false);
+    for (quote, grade) in [
+        ("We   derecognise", "normalised"),
+        ("Now We derecognise the item.", "partial"),
+    ] {
+        let candidate = fixture.call("verify-quote", &[&sha, "1", quote]);
+        assert_eq!(candidate["grade"], grade);
+        assert_eq!(candidate["verified"], false);
+    }
+}
+
 /// Run `mcp ROOT` on `requests` until stdin closes; return its replies and stderr.
 fn mcp(root: &Path, requests: &[Value]) -> (Vec<Value>, String) {
     mcp_input(root, &mcp_lines(requests))

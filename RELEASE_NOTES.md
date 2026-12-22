@@ -2,6 +2,8 @@
 
 Rebuild in a new snapshot directory to correct paragraph boundaries. Keep the old index for citations and run `verify` on the new one. The source PDFs and page text stay unchanged.
 
+Quotation checks now require complete words at both ends. For example, `recognise` no longer matches inside `derecognise`. The `verify-quote` command prints the same JSON fields and exits 1 for grade `none`. If you use a script, keep the JSON from that exit and check `verified` before quoting.
+
 In AASB S2, paragraph 22 stops before the deletion marker, B26 to B28 exclude following headings and B31 continues onto the next page. Aus37.2 ends at the repeal in the December 2025 compilation.
 
 Lookups now recognise labels such as `39AA` and `AusCFAus136.1`. The index separates more footnotes and amendment instructions from the numbered text. It preserves sentences that continue across pages even when the extraction marks them as headings.
