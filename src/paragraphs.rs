@@ -223,17 +223,14 @@ fn after_deleted_marker(line: &str) -> Option<usize> {
     }
     let label = label_at(line)?;
     let after_label = line.find(label)? + label.len();
-    let marker = after_label + line[after_label..].find('[')?;
     let body = plain_start(&line[after_label..]);
     if !body.starts_with("[Deleted") && !body.starts_with("[Not included]") {
         return None;
     }
-    let close = marker + line[marker..].find(']')? + 1;
-    let rest = close + line[close..].find(|c: char| !c.is_whitespace())?;
-    let next = &line[rest..];
+    let next = body.split_once(']')?.1.trim_start();
     (label_at(next).is_some()
         || deleted_range(next).is_some_and(|(first, _)| follows(label, first)))
-    .then_some(rest)
+    .then_some(line.len() - next.len())
 }
 
 /// Copyright notice pages number their clauses like paragraphs; contents pages list labels.
@@ -428,9 +425,8 @@ fn page_lines<'a>(pages: &'a [Page], readings: Option<&'a [String]>) -> Vec<Line
         if before_anchor && let Some(reading) = page_reading(line.page, readings) {
             let next_label =
                 next_anchor.and_then(|(page, label)| (page == line.page.page).then_some(label));
-            let body = without_inline_heading(line.text);
-            if body.len() < line.text.len()
-                && separate_title(reading, &line.text[body.len()..], next_label)
+            if let Some((body, title)) = split_inline_heading(line.text)
+                && separate_title(reading, title, next_label)
             {
                 line.text = body;
             } else if line.anchor.is_none()
@@ -466,13 +462,13 @@ fn introduced_caption(previous: &[Line<'_>], text: &str) -> bool {
 
 /// A title can share a line with the preceding sentence and the next paragraph.
 /// Shorten only the preceding span so the next start retains its original column.
-fn without_inline_heading(text: &str) -> &str {
+fn split_inline_heading(text: &str) -> Option<(&str, &str)> {
     for (at, _) in text.rmatch_indices(" *") {
         if text[..at].trim_end_matches('*').ends_with(['.', ']']) && marked_title(&text[at + 1..]) {
-            return &text[..at];
+            return Some(text.split_at(at));
         }
     }
-    text
+    None
 }
 
 /// An emphasised phrase can be prescribed wording. Only treat it as a title if
@@ -1173,10 +1169,9 @@ fn candidate(
         reasons.push("No adjacent numbered paragraph confirms the ending.");
     }
     let section = |i: usize| section_heading(&lines[start..i], &lines[i]);
-    if let Some(index) = (start + 1..end).find(|i| !lines[*i].skip && section(*i)) {
-        if (index + 1..end)
-            .any(|i| !lines[i].skip && !lines[i].text.trim().is_empty() && !section(i))
-        {
+    let mut interior = start + 1..end;
+    if let Some(index) = interior.find(|i| !lines[*i].skip && section(*i)) {
+        if interior.any(|i| !lines[i].skip && !lines[i].text.trim().is_empty() && !section(i)) {
             reasons.push("A section heading interrupts text before the next paragraph anchor.");
         }
         end = index;
@@ -2609,6 +2604,8 @@ might use.
         }
         assert!(!nested_title("**Plain ordinary wording.**"));
         assert!(!nested_title("**Keep *the title* in this sentence.**"));
+        assert!(!nested_title("**Issue of *A guide*** <u>unclosed"));
+        assert!(!nested_title("**Issue of *A guide*** missing start</u>"));
     }
 
     #[test]
@@ -2682,7 +2679,8 @@ might use.
             "1 Earlier.\n2 The first example contains these words here.".to_owned(),
             "1 A following example starts right here.\n2 The second example contains these words here.".to_owned(),
         ];
-        let entries = index(&[first, second], Some(&readings));
+        let mut pages = [first, second];
+        let entries = index(&pages, Some(&readings));
         assert_eq!(
             entries
                 .iter()
@@ -2691,6 +2689,15 @@ might use.
             [(1, "1"), (1, "2"), (2, "1"), (2, "2")]
         );
         assert_eq!(entries[2].candidate["needs_review"], true);
+        for heading in ["# Chapter Example", "# c Example"] {
+            pages[1] = page(
+                2,
+                &format!(
+                    "{heading}\nA following example starts right here. The second example contains these words here."
+                ),
+            );
+            assert_eq!(index(&pages, Some(&readings)).len(), 2);
+        }
     }
 
     #[test]
@@ -2729,11 +2736,14 @@ might use.
             "A sentence. **(b) A labelled condition**",
             "A sentence. **Part of a list; and**",
         ] {
-            assert_eq!(without_inline_heading(body), body);
+            assert_eq!(split_inline_heading(body), None);
         }
         assert_eq!(
-            without_inline_heading("**A complete sentence.** **Another heading (paragraph 3)**"),
-            "**A complete sentence.**"
+            split_inline_heading("**A complete sentence.** **Another heading (paragraph 3)**"),
+            Some((
+                "**A complete sentence.**",
+                " **Another heading (paragraph 3)**"
+            ))
         );
     }
 
@@ -2903,6 +2913,69 @@ This is a fabricated footnote the reader numbers."
         assert_eq!(fragments.len(), 1);
         // Without the reading nothing is placed and the column stays text.
         assert_eq!(labels(None), ["B24", "B28"]);
+    }
+
+    #[test]
+    fn wrapped_text_and_nonunique_labels_cannot_supply_a_missing_start() {
+        let words = "These six fabricated words begin the sentence.";
+        let wrapped = page(1, &format!("A sentence wraps after a comma,\n{words}"));
+        let reading = [format!("B4 {words}")];
+        assert!(recovered_labels(&wrapped, Some(&reading)).is_empty());
+        let only = page(1, words);
+        let repeated = [format!("B4 {words}\nB4 Another label starts elsewhere.")];
+        assert!(recovered_labels(&only, Some(&repeated)).is_empty());
+        let lowercase = ["B4 these six fabricated words begin the sentence.".to_owned()];
+        let lower = page(1, &words.to_lowercase());
+        assert!(recovered_labels(&lower, Some(&lowercase)).is_empty());
+        let present = page(1, &format!("B4 A separate body.\n{words}"));
+        assert!(recovered_labels(&present, Some(&reading)).is_empty());
+    }
+
+    #[test]
+    fn only_the_repeated_inline_start_is_flagged() {
+        let pages = [page(
+            1,
+            "**1 Finished.** 2 [Deleted]\n2 Another use.\n3 Later.",
+        )];
+        let flags: Vec<_> = page_lines(&pages, None)
+            .iter()
+            .filter(|line| line.anchor == Some("2"))
+            .map(|line| line.repeated)
+            .collect();
+        assert_eq!(flags, [true, false]);
+        let table = [page(
+            1,
+            "1 Finished. 2 [Deleted]\n|2|A second use.|\n3 Later.",
+        )];
+        let lines = page_lines(&table, None);
+        let inline = lines
+            .iter()
+            .find(|line| line.text == "2 [Deleted]")
+            .unwrap();
+        assert!(inline.repeated);
+    }
+
+    #[test]
+    fn a_split_must_advance_past_the_complete_marker() {
+        let text = "AusCF1   [Deleted]    AusCF2 Next.";
+        let tail = PageTail {
+            reading: None,
+            texts: &[text],
+            recovered: &[],
+            pages_after: &[],
+            recovered_after: &[],
+            occurrences: &HashMap::new(),
+        };
+        let offset = text.find("AusCF2");
+        assert_eq!(tail.split_at(text, 0, 0, Some("AusCF1")), offset);
+        assert_eq!(
+            tail.split_at("AusCF1 Plain text.", 0, 0, Some("AusCF1")),
+            None
+        );
+        assert_eq!(after_deleted_marker("AusCF1   [Deleted]"), None);
+        assert_eq!(after_deleted_marker("AusCF1   [Deleted"), None);
+        assert_eq!(deleted_range(text), None);
+        assert_eq!(following("Plain text.", "1", &HashMap::new(), None), None);
     }
 
     #[test]
