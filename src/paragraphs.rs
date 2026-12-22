@@ -2285,6 +2285,25 @@ might use.
     }
 
     #[test]
+    fn a_repeated_deletion_and_an_indented_reader_start_keep_their_positions() {
+        let repeated = HashMap::from([("3", (2, 0, 0))]);
+        for marker in ["[Deleted]", "[Deleted by the AASB]"] {
+            let text = format!("2 Done. 3 {marker}");
+            assert_eq!(following(&text, "2", &repeated, None), Some(8));
+        }
+        let opening = "B10 The first six words are identical.";
+        let reading = format!("    {opening}");
+        assert!(
+            confirms_start(&reading, "B10", opening),
+            "reader indentation"
+        );
+        assert_eq!(deleted_range("B10 Ordinary text."), None);
+        assert_eq!(after_deleted_marker("B10 Ordinary text."), None);
+        assert_eq!(following(opening, "B10", &repeated, None), None);
+        assert!(footer("## AASB 42 STANDARD"), "running imprint");
+    }
+
+    #[test]
     fn table_cells_cannot_split_a_paragraph_at_a_deleted_range() {
         for table in [
             "| Cell. 2–3 [Deleted] 4 Next. |",
