@@ -90,13 +90,18 @@ Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory
 Keep the earlier index with its citations. The page text and source hashes stay
 the same, but a paragraph can now start or end at a different column.
 
-The corrected 22 December 2026 index contains 31,738 paragraphs from 190
+The corrected 22 December 2026 index contains 31,789 paragraphs from 190
 documents and 7,643 pages. Its `index_sha256` is
-`69bc18f1d7838fe734ac8cd03b34c1d8577173e1988d58412b14bd4dc401d663`.
-In the original AASB S2, paragraph 22 on page 11 ends before the deletion
-marker for 23. In the December 2025 compilation, B26 to B28 exclude the
-following headings and B31 continues onto page 24. The 14 recovered labels
-still require review, including 2 with more than one candidate.
+`2cd1f31d12da2b09ea6dd13f845a1e59daf1df5112cd09758b04b5a7715508f6`.
+
+In the September 2024 AASB S2, paragraph 22 on page 11 ends before the
+deletion marker for 23. The label also occurs on page 32. Paragraph 29 on
+pages 13 and 14 still needs review.
+
+In the December 2025 compilation, use pages 22 to 24 for B20 to B31.
+B26 to B28 exclude the following headings and B31 continues onto page 24.
+Appendix D repeats the labels on pages 39 to 41. The tool returns
+`ambiguous` for all 12 labels so you can select the passage by page.
 
 ### Earlier v0.4.0 index and search results
 
@@ -107,10 +112,11 @@ reading, and the corrected 21 November catalogue. It passed `verify` with
 `189ff1acfadf98f1346e93b8dece4cdec0f39253370a21fa21c3cab77b0b2084`.
 The rebuild date describes the index. It does not extend the source capture.
 
-All 14 previously missing AASB S2 labels now return candidates. In the
-September 2024 original, paragraph 22 is `ambiguous` and 29 is `needs_review`.
-In the December 2025 compilation, B20 to B30 are `needs_review` and B31 is
-`ambiguous`. Check the PDF before relying on any of these candidates.
+All 14 previously missing AASB S2 labels returned candidates in v0.4.0.
+In the September 2024 original, paragraph 22 was `ambiguous` and 29 was
+`needs_review`. In the December 2025 compilation, B20 to B30 were
+`needs_review` and B31 was `ambiguous`. Check the PDF before relying on
+any of these candidates.
 
 The 31 reference questions located all 87 paragraph versions. Of these,
 66 were `found`, 15 were `needs_review` and 6 were `ambiguous`.

@@ -194,6 +194,12 @@ struct Line<'a> {
     repeated: bool,
 }
 
+fn after_omission(text: &str) -> Option<&str> {
+    text.strip_prefix("[Deleted]")
+        .or_else(|| text.strip_prefix("[Deleted by the AASB]"))
+        .or_else(|| text.strip_prefix("[Not included]"))
+}
+
 /// A deleted range ends the previous paragraph without creating an entry for
 /// either endpoint. Only a numbered successor may share the line.
 fn deleted_range(line: &str) -> Option<(&str, &str)> {
@@ -205,10 +211,7 @@ fn deleted_range(line: &str) -> Option<(&str, &str)> {
     if !valid_label(last) || !same_series(first, last) || parts(first)? >= parts(last)? {
         return None;
     }
-    let tail = marker
-        .strip_prefix("[Deleted]")
-        .or_else(|| marker.strip_prefix("[Deleted by the AASB]"))?
-        .trim_start();
+    let tail = after_omission(marker)?.trim_start();
     (tail.is_empty() || label_at(tail).is_some_and(|label| follows(last, label)))
         .then_some((first, tail))
 }
@@ -311,7 +314,9 @@ fn sentence_labels(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
             let body = plain_start(&text[at..]);
             let after = plain_start(&body[body.find(char::is_whitespace)?..]);
             (!after.starts_with("Compilation date:")
-                && (after.starts_with(char::is_uppercase) || after.starts_with("[Deleted")))
+                && (after.starts_with(char::is_uppercase)
+                    || after.starts_with("[Deleted")
+                    || after.starts_with("[Not included]")))
             .then_some((at, label, plain))
         })
 }
@@ -413,26 +418,50 @@ fn page_lines<'a>(pages: &'a [Page], readings: Option<&'a [String]>) -> Vec<Line
         .collect();
     let mut lines = lines_with(pages, &label_starts(pages, &skipped), &recovered, readings);
     let mut before_anchor = false;
-    for line in lines.iter_mut().rev() {
+    let mut next_anchor = None;
+    for index in (0..lines.len()).rev() {
+        let (previous, rest) = lines.split_at_mut(index);
+        let line = &mut rest[0];
         if line.skip || line.text.trim().is_empty() {
             continue;
         }
         if before_anchor && let Some(reading) = page_reading(line.page, readings) {
+            let next_label =
+                next_anchor.and_then(|(page, label)| (page == line.page.page).then_some(label));
             let body = without_inline_heading(line.text);
-            if body.len() < line.text.len() && separate_title(reading, &line.text[body.len()..]) {
+            if body.len() < line.text.len()
+                && separate_title(reading, &line.text[body.len()..], next_label)
+            {
                 line.text = body;
             } else if line.anchor.is_none()
                 && !heading(line.text)
-                && marked_title(line.text)
-                && separate_title(reading, line.text)
+                && (marked_title(line.text) || nested_title(line.text))
+                && !introduced_caption(previous, line.text)
+                && separate_title(reading, line.text, next_label)
             {
                 line.skip = true;
                 continue;
             }
         }
-        before_anchor = line.anchor.is_some() || heading(line.text);
+        next_anchor = line.anchor.map(|label| (line.page.page, label));
+        before_anchor = next_anchor.is_some() || heading(line.text);
     }
     lines
+}
+
+/// A colon can introduce a required caption on a separate, emphasised line.
+fn introduced_caption(previous: &[Line<'_>], text: &str) -> bool {
+    // Page numbers and all-capital running headings also occur after a colon.
+    text.starts_with('*')
+        && text
+            .split("<u>")
+            .flat_map(|s| s.split("</u>"))
+            .any(|s| s.chars().any(char::is_lowercase))
+        && previous
+            .iter()
+            .rev()
+            .find(|line| !line.skip && !line.text.trim().is_empty())
+            .is_some_and(|line| line.text.trim_end_matches('*').ends_with(':'))
 }
 
 /// A title can share a line with the preceding sentence and the next paragraph.
@@ -448,29 +477,73 @@ fn without_inline_heading(text: &str) -> &str {
 
 /// An emphasised phrase can be prescribed wording. Only treat it as a title if
 /// the independent reading sets the whole phrase on its own line or lines.
-fn separate_title(reading: &str, marked: &str) -> bool {
+fn separate_title(reading: &str, marked: &str, next: Option<&str>) -> bool {
     let title = marked
         .replace(['*', '_'], "")
         .replace("<u>", "")
         .replace("</u>", "");
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    // A later heading can repeat a caption quoted inline on this same page.
-    let page = reading.split_whitespace().collect::<Vec<_>>().join(" ");
-    if page.matches(&title).take(2).count() != 1 {
-        return false;
-    }
     let mut rest = title.as_str();
-    for line in reading.lines().map(str::trim).filter(|s| !s.is_empty()) {
+    let mut lines = reading
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    while let Some(line) = lines.next() {
+        let normalised;
+        let line = if line.contains("  ") {
+            normalised = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            &normalised
+        } else {
+            line
+        };
         let Some(after) = rest.strip_prefix(line) else {
             rest = &title;
             continue;
         };
         if after.is_empty() {
-            return true;
+            // A title can recur in body text. A quoted caption elsewhere on
+            // this page cannot establish a break before a different paragraph.
+            let page = reading.split_whitespace().collect::<String>();
+            let compact = title.split_whitespace().collect::<String>();
+            if (!nested_title(marked.trim()) && page.matches(&compact).take(2).count() == 1)
+                || next.is_some_and(|label| {
+                    lines.peek().and_then(|line| label_at(line)) == Some(label)
+                        && reading
+                            .lines()
+                            .filter(|s| label_at(s) == Some(label))
+                            .take(2)
+                            .count()
+                            == 1
+                })
+            {
+                return true;
+            }
+            rest = &title;
+            continue;
         }
-        rest = after.strip_prefix(' ').unwrap_or(&title);
+        rest = after
+            .strip_prefix(' ')
+            .unwrap_or(if line.ends_with('-') { after } else { &title });
     }
     false
+}
+
+/// A standalone bold heading can italicise the title of a publication.
+/// Require a separately confirmed successor for this mixed typography.
+fn nested_title(text: &str) -> bool {
+    let Some((title, tail)) = text.strip_prefix("**").and_then(|s| s.rsplit_once("**")) else {
+        return false;
+    };
+    let mut parts = title.split('*');
+    parts
+        .next()
+        .is_some_and(|part| part.starts_with(char::is_uppercase))
+        && parts.next().is_some_and(|part| !part.is_empty())
+        && parts.next().is_some()
+        && parts.next().is_none()
+        && !title.ends_with(['.', ',', ':', ';', '!', '?'])
+        && (tail.is_empty() || (tail.starts_with(" <u>") && tail.ends_with("</u>")))
 }
 
 /// Long marked headings may end with a paragraph reference in parentheses.
@@ -738,14 +811,17 @@ fn following(
 ) -> Option<usize> {
     let single = sentence_labels(text)
         .find(|(at, inner, plain)| {
+            // An Australian framework paragraph can repeat the preceding
+            // number. Require an independent start, even for a unique label.
+            if inner.strip_prefix("AusCF") == Some(current) {
+                return reading.is_some_and(|page| confirms_start(page, inner, &text[*at..]));
+            }
             if !follows(current, inner) {
                 return false;
             }
             let deleted = plain_start(&text[*at..])
                 .split_once(char::is_whitespace)
-                .is_some_and(|(_, tail)| {
-                    tail.starts_with("[Deleted]") || tail.starts_with("[Deleted by the AASB]")
-                });
+                .is_some_and(|(_, tail)| after_omission(tail).is_some());
             deleted
                 || occurrences.get(inner).is_some_and(|starts| {
                     if *plain {
@@ -757,7 +833,7 @@ fn following(
                 || reading.is_some_and(|page| confirms_start(page, inner, &text[*at..]))
         })
         .map(|(at, _, _)| at);
-    if !text.contains("[Deleted") || text.trim_start().starts_with('|') || text.contains("<table") {
+    if !text.contains('–') || text.trim_start().starts_with('|') || text.contains("<table") {
         return single;
     }
     let range = sentence_ends(text).find_map(|(at, _)| {
@@ -915,12 +991,18 @@ fn confirms_start(reading: &str, label: &str, text: &str) -> bool {
     let Some((index, line)) = matches.next() else {
         return false;
     };
+    if matches.next().is_some() {
+        return false;
+    }
+    // A list introduction can occupy a whole line of fewer than six words.
+    // Require the complete labelled line in both readings.
+    if label.starts_with("AusCF") && text.ends_with(':') && text == line.trim() {
+        return true;
+    }
     // Both label parsers have already isolated this exact prefix.
     let start = line.len() - plain_start(line).len() + label.len();
     let words = first_words(&[plain_start(text)], 0, label.len(), RECOVERY_WORDS);
-    matches.next().is_none()
-        && words.len() == RECOVERY_WORDS
-        && first_words(&lines, index, start, RECOVERY_WORDS) == words
+    words.len() == RECOVERY_WORDS && first_words(&lines, index, start, RECOVERY_WORDS) == words
 }
 
 struct PageTail<'a, 'b, 'c> {
@@ -1090,11 +1172,10 @@ fn candidate(
     if !next.is_some_and(|(i, next_label)| !lines[*i].repeated && follows(label, next_label)) {
         reasons.push("No adjacent numbered paragraph confirms the ending.");
     }
-    let section = |line: &Line<'_>| section_heading(line, lines[start].page.page);
-    if let Some(index) = (start + 1..end).find(|i| !lines[*i].skip && section(&lines[*i])) {
-        if lines[index + 1..end]
-            .iter()
-            .any(|line| !line.skip && !line.text.trim().is_empty() && !section(line))
+    let section = |i: usize| section_heading(&lines[start..i], &lines[i]);
+    if let Some(index) = (start + 1..end).find(|i| !lines[*i].skip && section(*i)) {
+        if (index + 1..end)
+            .any(|i| !lines[i].skip && !lines[i].text.trim().is_empty() && !section(i))
         {
             reasons.push("A section heading interrupts text before the next paragraph anchor.");
         }
@@ -1137,14 +1218,16 @@ fn candidate(
 }
 
 /// PDF typography sometimes promotes a wrapped sentence to a heading.
-fn section_heading(line: &Line<'_>, start_page: u32) -> bool {
+fn section_heading(previous: &[Line<'_>], line: &Line<'_>) -> bool {
     let text = line.text;
     let plain = plain_start(text).trim_end_matches('*');
     deleted_range(text).is_some()
         || heading(text)
+            && !introduced_caption(previous, text)
             && !(text.starts_with("## ")
                 && (plain.starts_with(char::is_lowercase)
-                    || (line.page.page == start_page && plain.ends_with(['.', ',', ';']))))
+                    || (line.page.page == previous[0].page.page
+                        && plain.ends_with(['.', ',', ';']))))
 }
 
 fn span_reasons(selected: &[Line<'_>]) -> Vec<&'static str> {
@@ -2287,7 +2370,7 @@ might use.
     #[test]
     fn a_repeated_deletion_and_an_indented_reader_start_keep_their_positions() {
         let repeated = HashMap::from([("3", (2, 0, 0))]);
-        for marker in ["[Deleted]", "[Deleted by the AASB]"] {
+        for marker in ["[Deleted]", "[Deleted by the AASB]", "[Not included]"] {
             let text = format!("2 Done. 3 {marker}");
             assert_eq!(following(&text, "2", &repeated, None), Some(8));
         }
@@ -2301,6 +2384,56 @@ might use.
         assert_eq!(after_deleted_marker("B10 Ordinary text."), None);
         assert_eq!(following(opening, "B10", &repeated, None), None);
         assert!(footer("## AASB 42 STANDARD"), "running imprint");
+    }
+
+    #[test]
+    fn framework_additions_need_a_matching_start_on_the_same_page() {
+        let text =
+            "1 Finished. AusCF1 Some entities have additional reporting requirements.\n2 Later.";
+        let pages = [page(1, text)];
+        let reading = [text.replace(". AusCF1", ".\nAusCF1")];
+        let entries = index(&pages, Some(&reading));
+        assert_eq!(entries[0].text, "1 Finished.");
+        assert_eq!(entries[1].label, "AusCF1");
+        assert_eq!(index(&pages, None).len(), 2);
+        assert_eq!(index(&pages, Some(&[text.to_owned()])).len(), 2);
+        assert_eq!(
+            index(&pages, Some(&[reading[0].replace("entities", "others")])).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_complete_framework_list_lead_requires_an_exact_unique_line() {
+        let lead = "AusCF1 The groups are:";
+        let pages = [page(1, &format!("1 Finished. {lead}\n(a) First\n2 Next."))];
+        let reading = [format!("1 Finished.\n{lead}\n(a) First\n2 Next.")];
+        let entries = index(&pages, Some(&reading));
+        assert_eq!(entries[0].text, "1 Finished.");
+        assert_eq!(entries[1].text, "AusCF1 The groups are:\n(a) First");
+        assert!(!confirms_start(&format!("{lead} more"), "AusCF1", lead));
+        assert!(!confirms_start(&format!("{lead}\n{lead}"), "AusCF1", lead));
+    }
+
+    #[test]
+    fn omitted_ranges_split_without_inventing_their_endpoints() {
+        let pages = [page(
+            1,
+            "B2 Finished. B3– B7 [Not included] B8 Later. B9 [Not included] B10 Other.",
+        )];
+        let entries = index(&pages, None);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "B2 Finished.",
+                "B8 Later.",
+                "B9 [Not included]",
+                "B10 Other."
+            ]
+        );
     }
 
     #[test]
@@ -2402,7 +2535,7 @@ might use.
         assert_eq!(index(&pages, None)[0].text, body);
         assert_eq!(index(&pages, Some(&reading))[0].text, body);
         assert!(
-            !separate_title("Annual reports", "**Annual report**"),
+            !separate_title("Annual reports", "**Annual report**", None),
             "no partial match"
         );
         let repeated = [page(
@@ -2417,6 +2550,99 @@ might use.
         let pages = [page(1, &format!("1 First.\n{heading}\n2 Next."))];
         let reading = ["1 First.\nA longer heading\ncontinued on another line\n2 Next.".to_owned()];
         assert_eq!(index(&pages, Some(&reading))[0].text, "1 First.");
+    }
+
+    #[test]
+    fn prescribed_captions_after_a_colon_remain_in_the_paragraph() {
+        for caption in [
+            "**Prepared under *AASB 101***",
+            "**Prepared under *Example rules* for** <u>each entity</u>",
+            "*First category*",
+        ] {
+            let body =
+                format!("B1 Each report must contain the following line verbatim:\n\n{caption}");
+            let text = format!("{body}\nB2 Another requirement.");
+            let reading = [text.replace('*', "").replace("<u>", "").replace("</u>", "")];
+            let pages = [page(1, &text)];
+            assert!(index(&pages, Some(&reading))[0].text.ends_with(caption));
+            assert!(index(&pages, None)[0].text.ends_with(caption));
+        }
+    }
+
+    #[test]
+    fn a_list_lead_does_not_turn_running_text_into_a_caption() {
+        let pages = [page(
+            1,
+            "B1 The amounts are:\n**BASIS FOR CONCLUSIONS** <u>EXAMPLE</u>\nB2 Later.",
+        )];
+        let reading = ["B1 The amounts are:\nBASIS FOR CONCLUSIONS\nEXAMPLE\nB2 Later.".to_owned()];
+        assert_eq!(index(&pages, Some(&reading))[0].text, "B1 The amounts are:");
+        for imprint in [
+            "**BASIS FOR CONCLUSIONS**",
+            "**AASB 99 BASIS FOR CONCLUSIONS**",
+            "**13**",
+        ] {
+            let pages = [page(
+                1,
+                &format!("B1 The amounts are:\n{imprint}\nB2 Later."),
+            )];
+            assert_eq!(index(&pages, None)[0].text, "B1 The amounts are:");
+        }
+    }
+
+    #[test]
+    fn titles_with_one_italic_work_need_the_printed_successor() {
+        for (marked, text) in [
+            (
+                "**Issue of *An example publication***",
+                "Issue of An example publication",
+            ),
+            (
+                "**Options using *A guide* as** <u>the basis?</u>",
+                "Options using A guide as\nthe basis?",
+            ),
+        ] {
+            let pages = [page(1, &format!("BC1 Finished.\n{marked}\nBC2 Next."))];
+            let reading = [format!("BC1 Finished.\n{text}\nBC2 Next.")];
+            assert_eq!(index(&pages, Some(&reading))[0].text, "BC1 Finished.");
+            assert!(!separate_title(&reading[0], marked, Some("BC3")));
+        }
+        assert!(!nested_title("**Plain ordinary wording.**"));
+        assert!(!nested_title("**Keep *the title* in this sentence.**"));
+    }
+
+    #[test]
+    fn a_repeated_title_needs_its_own_line_and_the_same_unique_successor() {
+        let pages = [page(
+            1,
+            "1 Finished. **Annual totals**\n2 Annual totals include grants.\n\n*Other income*\n3 Other income is separate.",
+        )];
+        let reading = ["1 Finished.\nAnnual totals\n\n2 Annual totals include grants.\nOther income\n3 Other income is separate.".to_owned()];
+        let entries = index(&pages, Some(&reading));
+        assert_eq!(entries[0].text, "1 Finished.");
+        assert_eq!(entries[1].text, "2 Annual totals include grants.");
+        let pages = [page(
+            1,
+            "## Annual totals\nB1 Earlier.\nB2 Finished. **Annual totals**\nB3 Later.",
+        )];
+        let reading =
+            ["Annual totals\nB1 Earlier.\nB2 Finished.\nAnnual totals\nB3 Later.".to_owned()];
+        assert_eq!(index(&pages, Some(&reading))[1].text, "B2 Finished.");
+        assert!(!separate_title(
+            "Annual totals\n2 Annual totals here.\n2 Duplicate.",
+            "**Annual totals**",
+            Some("2")
+        ));
+        assert!(separate_title(
+            "Non-\nfinancial   assets\n3 New.",
+            "**Non-financial assets**",
+            None
+        ));
+        assert!(!separate_title(
+            "Non\nfinancial assets",
+            "**Nonfinancial assets**",
+            None
+        ));
     }
 
     #[test]
