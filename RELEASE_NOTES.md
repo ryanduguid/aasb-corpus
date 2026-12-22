@@ -1,3 +1,9 @@
+# v0.4.0
+
+`paragraph`, `page` and `verify-quote` (plus the `get_aasb_paragraph`, `get_aasb_page` and `verify_aasb_quote` MCP tools) now accept `--as-at YYYY-MM-DD` / `as_at`, matching `search` and `catalogue` by evaluating catalogue `applies_to_periods_text` metadata and attaching `superseded`, `validity` and `as_at_boundary` (#91).
+
+This release also updates `README.md`, `llms.txt` and `RELEASE_NOTES.md` for Australian accounting and audit discovery, reuses the metadata helper across page queries to remove redundant lookups and expands dated-reader CLI and MCP regression coverage (#91).
+
 # v0.3.0
 
 `search` and `catalogue` (plus the `search_aasb_pages` and `list_aasb_documents` MCP tools) now accept `--as-at YYYY-MM-DD` / `as_at` to evaluate catalogue `applies_to_periods_text` metadata and attach `superseded` (`true`, `false` or `null`) alongside `validity` (`status`: `current`, `not_yet_effective`, `superseded` or `null`, retaining static `superseded_by` on schema 4 indexes) and `as_at_boundary` (#87, #89).
