@@ -979,6 +979,25 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
     search_with_cache(connection, query, options, None)
 }
 
+fn check_search_tables(
+    connection: &Connection,
+    options: &QueryOptions,
+    cache: Option<&mut SearchCache>,
+) -> Result<()> {
+    if options.stem || options.paragraphs {
+        let version = cached_schema_version(connection, cache)?;
+        if options.stem && version < 2 {
+            return Err("this index has no stem table; rebuild it as the README describes".into());
+        }
+        if options.paragraphs && version < 3 {
+            return Err(
+                "this index has no paragraph table; rebuild it as the README describes".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn search_with_cache(
     connection: &Connection,
     query: &str,
@@ -988,27 +1007,17 @@ fn search_with_cache(
     if query.trim().is_empty() {
         return Err("search query must not be blank".into());
     }
-    let stem = options.stem;
-    if stem || options.paragraphs {
-        let version = cached_schema_version(connection, cache.as_deref_mut())?;
-        if stem && version < 2 {
-            return Err("this index has no stem table; rebuild it as the README describes".into());
-        }
-        if options.paragraphs && version < 3 {
-            return Err(
-                "this index has no paragraph table; rebuild it as the README describes".into(),
-            );
-        }
-    }
+    check_search_tables(connection, options, cache.as_deref_mut())?;
     let unit = if options.paragraphs {
         "paragraphs"
     } else {
         "pages"
     };
-    let table = format!("{unit}_{}", if stem { "stem" } else { "fts" });
+    let table = format!("{unit}_{}", if options.stem { "stem" } else { "fts" });
     let selected = selected_documents(connection, options, cache.as_deref_mut())?;
     let mut hits = search_hits(
         connection,
+        unit,
         &table,
         query,
         selected.as_deref(),
@@ -1027,7 +1036,7 @@ fn search_with_cache(
     if options.paragraphs {
         result["paragraphs"] = json!(true);
     }
-    if stem {
+    if options.stem {
         result["stemmed"] = json!(true);
         result["stem_boundary"] = json!(
             "Stemmed hits match word forms, not the query's words. Check any quotation with verify-quote."
@@ -1359,8 +1368,30 @@ fn reorder_hits(
     }
 }
 
+fn record_wording(
+    row: &rusqlite::Row<'_>,
+    words: &[&str],
+    w: &SearchWindow,
+    stem: bool,
+    scores: &mut [f64; 2],
+    matches: &mut Vec<Wording>,
+) -> Result<()> {
+    let i = matches.len();
+    if i == w.fifth || i == w.fifth + 1 {
+        scores[i - w.fifth] = -row.get::<_, f64>(9)?;
+    }
+    let needed = stem || i == w.fifth || (i == w.fifth + 1 && close_score(*scores));
+    matches.push(if needed {
+        wording(row.get_ref(8)?.as_str()?, words)
+    } else {
+        Wording::StemOnly
+    });
+    Ok(())
+}
+
 fn search_hits(
     connection: &Connection,
+    content: &str,
     table: &str,
     query: &str,
     selected: Option<&str>,
@@ -1370,11 +1401,6 @@ fn search_hits(
     let terms = order_terms(query, options);
     let mut statement = connection.prepare_cached(&search_sql(table, options, terms.is_some()))?;
     let w = search_window(options, terms.is_some());
-    let content = if options.paragraphs {
-        "paragraphs"
-    } else {
-        "pages"
-    };
     let bounds = match selected.filter(|_| options.version.is_some()) {
         Some(sha) => document_bounds(connection, content, sha, cache.as_deref_mut())?,
         None => None,
@@ -1392,16 +1418,7 @@ fn search_hits(
         if let Some(words) = &terms
             && hits.len() < w.window
         {
-            let i = hits.len();
-            if i == w.fifth || i == w.fifth + 1 {
-                scores[i - w.fifth] = -row.get::<_, f64>(9)?;
-            }
-            let needed = options.stem || i == w.fifth || (i == w.fifth + 1 && close_score(scores));
-            matches.push(if needed {
-                wording(row.get_ref(8)?.as_str()?, words)
-            } else {
-                Wording::StemOnly
-            });
+            record_wording(row, words, &w, options.stem, &mut scores, &mut matches)?;
         }
         hits.push(read_hit_row(row, docs)?);
     }
@@ -2945,65 +2962,44 @@ mod tests {
     #[test]
     fn search_cache_covers_version_and_standard_lookups() {
         let connection = search_fixture();
-        connection
-            .execute(
-                "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')",
-                [],
-            )
-            .unwrap();
+        let rebuild = "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')";
+        connection.execute(rebuild, []).unwrap();
         let (sha, doc_b) = ("a".repeat(64), "b".repeat(64));
         let mut cache = SearchCache::default();
+        let run = |o: &QueryOptions, c: &mut SearchCache| {
+            search_with_cache(&connection, "lease", o, Some(c)).unwrap()
+        };
         let mut opts = QueryOptions {
             paragraphs: true,
             stem: true,
             version: Some(sha.clone()),
             ..Default::default()
         };
-        let first = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap();
+        let first = run(&opts, &mut cache);
         assert_eq!(cache.schema_version, Some(4));
-        assert!(cache.known_versions.contains(&sha));
-        assert!(cache.documents.contains_key(&sha));
-        assert_eq!(
-            first,
-            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()
-        );
+        assert!(cache.known_versions.contains(&sha) && cache.documents.contains_key(&sha));
+        assert_eq!(first, run(&opts, &mut cache));
         opts.standard = Some("AASB 16".into());
-        assert_eq!(
-            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()["results"],
-            json!([])
-        );
+        assert_eq!(run(&opts, &mut cache)["results"], json!([]));
         opts.version = Some(doc_b.clone());
-        let b_miss = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap();
+        let b_miss = run(&opts, &mut cache);
         assert_eq!(b_miss["results"][0]["document_sha256"], doc_b);
-        assert_eq!(
-            b_miss,
-            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()
-        );
+        assert_eq!(b_miss, run(&opts, &mut cache));
         opts.version = None;
         opts.standard = Some("aasb16".into());
-        let std_miss = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap();
+        let std_miss = run(&opts, &mut cache);
         assert!(cache.standards.contains_key("AASB16"));
-        assert_eq!(
-            std_miss,
-            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()
-        );
+        assert_eq!(std_miss, run(&opts, &mut cache));
         opts.standard = Some("AASB 999".into());
-        assert_eq!(
-            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()["results"],
-            json!([])
-        );
+        assert_eq!(run(&opts, &mut cache)["results"], json!([]));
         assert!(!cache.standards.contains_key("AASB999"));
     }
 
     #[test]
     fn search_cache_reports_missing_versions_empty_docs_and_missing_tables() {
         let connection = search_fixture();
-        connection
-            .execute(
-                "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')",
-                [],
-            )
-            .unwrap();
+        let rebuild = "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')";
+        connection.execute(rebuild, []).unwrap();
         let empty = "e".repeat(64);
         connection
             .execute("INSERT INTO documents VALUES(?1,0,'[]','[]',?1)", [&empty])
@@ -3013,37 +3009,26 @@ mod tests {
             paragraphs: true,
             stem: true,
             version: Some("f".repeat(64)),
-            standard: Some("AASB 16".into()),
             ..Default::default()
         };
         for standard in [Some("AASB 16".into()), None] {
             opts.standard = standard;
-            assert_eq!(
-                search_with_cache(&connection, "lease", &opts, Some(&mut cache))
-                    .unwrap_err()
-                    .to_string(),
-                "version is not present in this snapshot"
-            );
+            let err = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap_err();
+            assert_eq!(err.to_string(), "version is not present in this snapshot");
         }
         assert!(catalogue(&connection, &opts).is_err());
         opts.version = Some(empty);
-        assert_eq!(
-            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()["results"],
-            json!([])
-        );
+        let empty_res = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap();
+        assert_eq!(empty_res["results"], json!([]));
         let missing_docs = Connection::open_in_memory().unwrap();
         for standard in [None, Some("AASB 16".into())] {
-            let missing_opts = QueryOptions {
+            let missing = QueryOptions {
                 version: Some("a".repeat(64)),
                 standard,
                 ..Default::default()
             };
-            assert!(
-                selected_documents(&missing_docs, &missing_opts, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("no such table: documents")
-            );
+            let err = selected_documents(&missing_docs, &missing, None).unwrap_err();
+            assert!(err.to_string().contains("no such table: documents"));
         }
     }
 
