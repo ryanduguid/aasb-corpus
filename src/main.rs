@@ -618,7 +618,9 @@ fn cited_by(connection: &Connection, metadata: &[Value], label: &str) -> Result<
 }
 
 fn schema_version(connection: &Connection) -> Result<i64> {
-    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    Ok(connection
+        .prepare_cached("PRAGMA user_version")?
+        .query_row([], |row| row.get(0))?)
 }
 
 /// The refusal every command and MCP tool gives when `root` has no index, naming the
@@ -851,7 +853,11 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
             .into_iter()
             .map(|document| document["document_sha256"].clone())
             .collect();
-        Some(serde_json::to_string(&documents)?)
+        if options.version.is_some() {
+            options.version.clone().filter(|_| !documents.is_empty())
+        } else {
+            Some(serde_json::to_string(&documents)?)
+        }
     } else {
         None
     };
@@ -969,9 +975,9 @@ fn build_search_hit(connection: &Connection, row: HitRow, options: &QueryOptions
     Ok(hit)
 }
 
-fn search_sql(table: &str, paragraphs: bool, filtered: bool) -> String {
+fn search_sql(table: &str, options: &QueryOptions, compare: bool) -> String {
     // Paragraph hits name their label and position; page hits their provenance.
-    let (content, page, detail, position) = if paragraphs {
+    let (content, page, detail, position) = if options.paragraphs {
         (
             "paragraphs",
             "p.pdf_page",
@@ -985,17 +991,27 @@ fn search_sql(table: &str, paragraphs: bool, filtered: bool) -> String {
         "p.document_sha256,{page},
         snippet({table},0,'[',']',' … ',40),{detail},p.needs_review,d.aliases,d.metadata"
     );
-    // A version filter already narrows the results. Avoid a second FTS lookup.
-    if filtered {
-        let body = if table == "paragraphs_stem" {
-            ",p.text"
+    if options.version.is_some() || options.standard.is_some() {
+        let body = if compare {
+            format!(",p.text,-bm25({table})")
         } else {
-            ""
+            String::new()
+        };
+        // Limit FTS to the document's row range. The hash still excludes
+        // unrelated rows in snapshots where documents are interleaved.
+        let filter = if options.version.is_some() {
+            format!(
+                "p.document_sha256=?2 AND {table}.rowid BETWEEN
+                (SELECT min(id) FROM {content} WHERE document_sha256=?2) AND
+                (SELECT max(id) FROM {content} WHERE document_sha256=?2)"
+            )
+        } else {
+            "p.document_sha256 IN (SELECT value FROM json_each(?2))".to_owned()
         };
         return format!(
             "SELECT {fields}{body} FROM {table} JOIN {content} p ON p.id={table}.rowid
             JOIN documents d ON d.sha256=p.document_sha256
-            WHERE {table} MATCH ?1 AND p.document_sha256 IN (SELECT value FROM json_each(?2))
+            WHERE {table} MATCH ?1 AND {filter}
             ORDER BY bm25({table}),p.document_sha256,{position} LIMIT ?3 OFFSET ?4"
         );
     }
@@ -1017,15 +1033,20 @@ fn search_sql(table: &str, paragraphs: bool, filtered: bool) -> String {
 }
 
 const PROTECTED_HITS: usize = 3;
+const SHORTLIST: usize = 5;
 const MAX_ORDER_TERMS: usize = 8;
 
-// Only compare wording for short, plain stemmed queries within one version.
+// Only compare wording for short, plain queries within one version.
 fn order_terms<'a>(query: &'a str, options: &QueryOptions) -> Option<Vec<&'a str>> {
-    if !options.stem
-        || !options.paragraphs
+    let (start, end) = if options.stem {
+        (PROTECTED_HITS, DEFAULT_SEARCH_LIMIT as usize)
+    } else {
+        (SHORTLIST - 1, SHORTLIST + 1)
+    };
+    if !options.paragraphs
         || options.version.is_none()
-        || options.offset >= i64::from(DEFAULT_SEARCH_LIMIT)
-        || options.offset + i64::from(options.limit) <= PROTECTED_HITS as i64
+        || options.offset >= end as i64
+        || options.offset + i64::from(options.limit) <= start as i64
     {
         return None;
     }
@@ -1045,38 +1066,63 @@ fn order_terms<'a>(query: &'a str, options: &QueryOptions) -> Option<Vec<&'a str
 #[derive(Debug, PartialEq, Eq)]
 enum Wording {
     StemOnly,
-    Literal,
-    InOrder,
+    Literal(usize),
+    InOrder(usize),
 }
 
 fn wording(text: &str, terms: &[&str]) -> Wording {
-    let mut positions = [usize::MAX; MAX_ORDER_TERMS];
-    let first = &mut positions[..terms.len()];
-    for (pos, word) in text.split(|ch: char| !ch.is_alphanumeric()).enumerate() {
+    let mut seen = [false; MAX_ORDER_TERMS];
+    let mut found = 0;
+    let mut start = 0;
+    let mut ordered = true;
+    let words = text.split(|ch: char| !ch.is_alphanumeric());
+    for (pos, word) in words.filter(|s| !s.is_empty()).enumerate() {
         if let Some(index) = terms
             .iter()
             .position(|term| term.eq_ignore_ascii_case(word))
+            && !seen[index]
         {
-            first[index] = first[index].min(pos);
+            if found == 0 {
+                start = pos;
+            }
+            seen[index] = true;
+            ordered &= index == found;
+            found += 1;
+            if found == terms.len() {
+                return if ordered {
+                    Wording::InOrder(pos - start)
+                } else {
+                    Wording::Literal(pos - start)
+                };
+            }
         }
     }
-    if first.contains(&usize::MAX) {
-        Wording::StemOnly
-    } else if first.is_sorted() {
-        Wording::InOrder
-    } else {
-        Wording::Literal
-    }
+    Wording::StemOnly
 }
 
-// Keep the leading results and never demote a paragraph with all the words.
 fn wording_swap(matches: &[Wording]) -> Option<(usize, usize)> {
     let preferred = matches
         .iter()
-        .position(|m| *m == Wording::InOrder)
-        .or_else(|| matches.iter().position(|m| *m == Wording::Literal))?;
+        .position(|m| matches!(m, Wording::InOrder(_)))
+        .or_else(|| {
+            matches
+                .iter()
+                .position(|m| matches!(m, Wording::Literal(_)))
+        })?;
     let earlier = (PROTECTED_HITS..preferred).find(|&i| matches[i] == Wording::StemOnly)?;
     Some((earlier, preferred))
+}
+
+// Compare the spans of the first occurrences at the shortlist boundary.
+// Equal scores retain source order.
+fn near_tie(matches: &[Wording], [fifth, sixth]: [f64; 2]) -> bool {
+    use Wording::{InOrder, Literal};
+    fifth > sixth
+        && sixth >= 0.995 * fifth
+        && matches!(
+            matches.get(SHORTLIST - 1..=SHORTLIST),
+            Some([Literal(wide) | InOrder(wide), InOrder(narrow)]) if narrow < wide
+        )
 }
 
 fn search_hits(
@@ -1086,22 +1132,32 @@ fn search_hits(
     selected: Option<&str>,
     options: &QueryOptions,
 ) -> Result<Vec<Value>> {
-    let sql = search_sql(table, options.paragraphs, selected.is_some());
-    let mut statement = connection.prepare_cached(&sql)?;
     let terms = order_terms(query, options);
+    let sql = search_sql(table, options, terms.is_some());
+    let mut statement = connection.prepare_cached(&sql)?;
     // Rank the same first window for every page size, then apply the offset.
     let skip = if terms.is_some() { options.offset } else { 0 };
     let mut limit = i64::from(options.limit) + 1 + skip;
+    let window = if options.stem {
+        DEFAULT_SEARCH_LIMIT as usize
+    } else {
+        SHORTLIST + 1
+    };
     if terms.is_some() {
-        limit = limit.max(i64::from(DEFAULT_SEARCH_LIMIT));
+        limit = limit.max(window as i64);
     }
     let mut rows = statement.query(params![query, selected, limit, options.offset - skip])?;
     let mut hits = Vec::new();
     let mut matches = Vec::new();
+    let mut scores = [0.0; 2];
     while let Some(row) = rows.next()? {
         if let Some(words) = &terms
-            && hits.len() < DEFAULT_SEARCH_LIMIT as usize
+            && hits.len() < window
         {
+            let i = hits.len();
+            if (SHORTLIST - 1..=SHORTLIST).contains(&i) {
+                scores[i + 1 - SHORTLIST] = row.get(8)?;
+            }
             matches.push(wording(row.get_ref(7)?.as_str()?, words));
         }
         hits.push(HitRow {
@@ -1114,8 +1170,12 @@ fn search_hits(
             metadata: row.get(6)?,
         });
     }
-    if let Some((earlier, preferred)) = wording_swap(&matches) {
+    if options.stem
+        && let Some((earlier, preferred)) = wording_swap(&matches)
+    {
         hits.swap(earlier, preferred);
+    } else if near_tie(&matches, scores) {
+        hits.swap(SHORTLIST - 1, SHORTLIST);
     }
     hits.into_iter()
         .skip(usize::try_from(skip)?)
@@ -2571,7 +2631,7 @@ mod tests {
         let words = order_terms("Cash  flow\tinvesting", &options).unwrap();
         assert_eq!(
             wording("cash and cash FLOW from investing.", &words),
-            Wording::InOrder
+            Wording::InOrder(5)
         );
         assert_eq!(
             wording("flows, cashflow and investing", &words),
@@ -2579,7 +2639,7 @@ mod tests {
         );
         assert_eq!(
             wording("Flow then cash flow from investing", &words),
-            Wording::Literal
+            Wording::Literal(5)
         );
     }
 
@@ -2587,14 +2647,43 @@ mod tests {
     fn wording_prefers_query_order_without_displacing_literal_hits() {
         use Wording::{InOrder, Literal, StemOnly};
         let mut matches = [
-            StemOnly, StemOnly, StemOnly, Literal, StemOnly, Literal, InOrder,
+            StemOnly,
+            StemOnly,
+            StemOnly,
+            Literal(4),
+            StemOnly,
+            Literal(4),
+            InOrder(4),
         ];
         assert_eq!(wording_swap(&matches), Some((4, 6)));
         assert_eq!(wording_swap(&matches[..6]), None);
         matches[3] = StemOnly;
         assert_eq!(wording_swap(&matches[..6]), Some((3, 5)));
-        matches[0] = InOrder;
+        matches[0] = InOrder(4);
         assert_eq!(wording_swap(&matches), None);
+    }
+
+    #[test]
+    fn shortlist_requires_a_tighter_ordered_match_and_a_small_score_gap() {
+        use Wording::{InOrder, Literal, StemOnly};
+        let mut rows = [
+            StemOnly,
+            StemOnly,
+            StemOnly,
+            StemOnly,
+            InOrder(10),
+            InOrder(9),
+        ];
+        assert!(near_tie(&rows, [200.0, 199.0]));
+        assert!(!near_tie(&rows, [200.0, 198.9]));
+        assert!(!near_tie(&rows, [200.0, 200.0]));
+        assert!(!near_tie(&rows[..5], [200.0, 199.0]));
+        rows[4] = Literal(12);
+        assert!(near_tie(&rows, [200.0, 199.0]));
+        rows[5] = InOrder(12);
+        assert!(!near_tie(&rows, [200.0, 199.0]));
+        rows[5] = Literal(4);
+        assert!(!near_tie(&rows, [200.0, 199.0]));
     }
 
     fn ordered_paragraph_fixture() -> (Connection, String) {
@@ -2617,6 +2706,58 @@ mod tests {
         }
         finish_tables(&connection, &json!({})).unwrap();
         (connection, sha)
+    }
+
+    #[test]
+    fn close_paragraphs_cross_the_page_boundary_within_one_version() {
+        let connection = Connection::open_in_memory().unwrap();
+        schema(&connection).unwrap();
+        let sha = "a".repeat(64);
+        let other = "b".repeat(64);
+        for hash in [&sha, &other] {
+            connection
+                .execute("INSERT INTO documents VALUES(?1,1,'[]','[]',?1)", [hash])
+                .unwrap();
+        }
+        // Put another document inside the row range. The final paragraph
+        // is one word longer but introduces the query words together.
+        let padding = "ordinary ".repeat(120);
+        for i in 0..7 {
+            let (hash, text) = match i {
+                1 => (&other, "cash flow investing".to_owned()),
+                6 => (&sha, format!("cash flow investing extra {padding}")),
+                _ => (&sha, format!("cash {padding}flow investing")),
+            };
+            connection.execute(
+                "INSERT INTO paragraphs(document_sha256,ordinal,label,pdf_page,needs_review,candidate,text)
+                 VALUES(?1,?2,?2,1,0,'{}',?3)", params![hash,i,text]
+            ).unwrap();
+        }
+        finish_tables(&connection, &json!({})).unwrap();
+        for stem in [false, true] {
+            let mut options = QueryOptions {
+                paragraphs: true,
+                stem,
+                version: Some(sha.clone()),
+                limit: 5,
+                ..Default::default()
+            };
+            let query = "cash flow investing";
+            let first = search(&connection, query, &options).unwrap();
+            assert_eq!(first["results"][4]["ordinal"], 6);
+            assert_eq!(first["next_offset"], 5);
+            options.offset = 5;
+            let next = search(&connection, query, &options).unwrap();
+            assert_eq!(next["results"][0]["ordinal"], 5);
+            assert_eq!(next["has_more"], false);
+            options.offset = 0;
+            options.limit = 6;
+            let all = search(&connection, query, &options).unwrap();
+            assert_eq!(all["results"][4], first["results"][4]);
+            assert_eq!(all["results"][5], next["results"][0]);
+            let reversed = search(&connection, "investing flow cash", &options).unwrap();
+            assert_eq!(reversed["results"][4]["ordinal"], 5);
+        }
     }
 
     #[test]
