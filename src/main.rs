@@ -873,11 +873,8 @@ fn selected_version(
         {
             return Ok(Some(sha.to_owned()));
         }
-        let exists = connection
-            .prepare_cached("SELECT 1 FROM documents WHERE sha256=?1")?
-            .query_row([sha], |r| r.get::<_, i64>(0))
-            .optional()?;
-        if exists.is_none() {
+        let mut statement = connection.prepare_cached("SELECT 1 FROM documents WHERE sha256=?1")?;
+        if !statement.exists([sha])? {
             return Err("version is not present in this snapshot".into());
         }
         if let Some(c) = cache {
@@ -889,11 +886,12 @@ fn selected_version(
     if let Some((_, metadata)) = cache.as_ref().and_then(|c| c.documents.get(sha)) {
         return Ok(matches_standard(metadata, &wanted).then(|| sha.to_owned()));
     }
-    let Some(raw) = connection
-        .prepare_cached("SELECT metadata FROM documents WHERE sha256=?1")?
+    let mut statement =
+        connection.prepare_cached("SELECT metadata FROM documents WHERE sha256=?1")?;
+    let attempt = statement
         .query_row([sha], |r| r.get::<_, String>(0))
-        .optional()?
-    else {
+        .optional();
+    let Some(raw) = attempt? else {
         return Err("version is not present in this snapshot".into());
     };
     let metadata: Vec<Value> = serde_json::from_str(&raw)?;
