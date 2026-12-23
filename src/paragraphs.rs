@@ -358,8 +358,7 @@ fn footnote_at(recent: [Option<&str>; 2], lines: &[&str], index: usize) -> bool 
     if (instruction
         .strip_prefix(label)
         .is_some_and(|body| body.starts_with(" Appendix ") && body.contains(" is added"))
-        || (numbered_instruction(instruction, label)
-            && instruction.ends_with("for ease of reference:")))
+        || (numbered_instruction(instruction, label) && instruction.ends_with(':')))
         && lines[..index]
             .iter()
             .filter_map(|s| label_at(s))
@@ -3696,14 +3695,18 @@ mod tests {
 
     #[test]
     fn an_instruction_after_two_extracts_can_introduce_the_next_page() {
-        let intro = "7 Paragraphs Aus1.2.1 and Aus1.3.1 are added. Other text is included for ease of reference:";
-        let text = format!(
-            "6 Paragraph 12 is amended.\nSP1.5 First quotation.\nAusSP1.5.1 Second quotation.\n{intro}\n## AASB 1 STANDARD"
-        );
-        let found = index(&[page(1, &text), page(2, "1.2 Another extract.")], None);
-        assert_eq!(found[3].label, "7");
-        assert_eq!(found[3].text, intro);
-        assert!(footnote_at([Some("SP1.5"), None], &["Body.", intro], 1));
+        for intro in [
+            "7 Paragraphs Aus1.2.1 and Aus1.3.1 are added. Other text is included for ease of reference:",
+            "7 Paragraphs Aus1.2.1 and Aus1.3.1 are added. For ease of reference. Notes are omitted:",
+        ] {
+            let text = format!(
+                "6 Paragraph 12 is amended.\nSP1.5 First quotation.\nAusSP1.5.1 Second quotation.\n{intro}\n## AASB 1 STANDARD"
+            );
+            let found = index(&[page(1, &text), page(2, "1.2 Another extract.")], None);
+            assert_eq!(found[3].label, "7");
+            assert_eq!(found[3].text, intro);
+            assert!(footnote_at([Some("SP1.5"), None], &["Body.", intro], 1));
+        }
     }
 
     #[test]
