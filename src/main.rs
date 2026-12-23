@@ -2906,7 +2906,6 @@ mod tests {
     #[test]
     fn document_bounds_cache_pages_paragraphs_and_empty_documents() {
         let connection = search_fixture();
-        store_paragraphs(&connection);
         let empty = "e".repeat(64);
         connection
             .execute("INSERT INTO documents VALUES(?1,0,'[]','[]',?1)", [&empty])
@@ -2938,7 +2937,12 @@ mod tests {
     #[test]
     fn search_cache_covers_version_and_standard_lookups() {
         let connection = search_fixture();
-        store_paragraphs(&connection);
+        connection
+            .execute(
+                "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')",
+                [],
+            )
+            .unwrap();
         let (sha, doc_b) = ("a".repeat(64), "b".repeat(64));
         let mut cache = SearchCache::default();
         let mut opts = QueryOptions {
@@ -2980,7 +2984,12 @@ mod tests {
     #[test]
     fn search_cache_reports_missing_versions_empty_docs_and_missing_tables() {
         let connection = search_fixture();
-        store_paragraphs(&connection);
+        connection
+            .execute(
+                "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')",
+                [],
+            )
+            .unwrap();
         let empty = "e".repeat(64);
         connection
             .execute("INSERT INTO documents VALUES(?1,0,'[]','[]',?1)", [&empty])
