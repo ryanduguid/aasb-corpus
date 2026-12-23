@@ -967,15 +967,9 @@ fn build_search_hit(connection: &Connection, row: HitRow, options: &QueryOptions
     Ok(hit)
 }
 
-fn search_hits(
-    connection: &Connection,
-    table: &str,
-    query: &str,
-    selected: Option<&str>,
-    options: &QueryOptions,
-) -> Result<Vec<Value>> {
+fn search_sql(table: &str, paragraphs: bool, filtered: bool) -> String {
     // Paragraph hits name their label and position; page hits their provenance.
-    let (content, page, detail, position) = if options.paragraphs {
+    let (content, page, detail, position) = if paragraphs {
         (
             "paragraphs",
             "p.pdf_page",
@@ -985,23 +979,45 @@ fn search_hits(
     } else {
         ("pages", "p.page", "p.provenance", "p.page")
     };
+    let fields = format!(
+        "p.document_sha256,{page},
+        snippet({table},0,'[',']',' … ',40),{detail},p.needs_review,d.aliases,d.metadata"
+    );
+    // A version filter already narrows the results. Avoid a second FTS lookup.
+    if filtered {
+        return format!(
+            "SELECT {fields} FROM {table} JOIN {content} p ON p.id={table}.rowid
+            JOIN documents d ON d.sha256=p.document_sha256
+            WHERE {table} MATCH ?1 AND p.document_sha256 IN (SELECT value FROM json_each(?2))
+            ORDER BY bm25({table}),p.document_sha256,{position} LIMIT ?3 OFFSET ?4"
+        );
+    }
     // Rank narrow rows first. Keep the second MATCH on the selected rowids
     // so snippet() sees the same query without rendering discarded results.
-    let mut statement = connection.prepare(&format!(
+    format!(
         "WITH hits AS MATERIALIZED (
             SELECT p.id,bm25({table}) AS score,p.document_sha256 AS sha,{position} AS pos
             FROM {table} JOIN {content} p ON p.id={table}.rowid
             WHERE {table} MATCH ?1
-            AND (?2 IS NULL OR p.document_sha256 IN (SELECT value FROM json_each(?2)))
             ORDER BY score,sha,pos LIMIT ?3 OFFSET ?4
         )
-        SELECT p.document_sha256,{page},
-        snippet({table},0,'[',']',' … ',40),{detail},p.needs_review,d.aliases,d.metadata
+        SELECT {fields}
         FROM hits CROSS JOIN {table} CROSS JOIN {content} p
         JOIN documents d ON d.sha256=p.document_sha256
         WHERE {table}.rowid=hits.id AND {table} MATCH ?1 AND p.id=hits.id
         ORDER BY hits.score,hits.sha,hits.pos"
-    ))?;
+    )
+}
+
+fn search_hits(
+    connection: &Connection,
+    table: &str,
+    query: &str,
+    selected: Option<&str>,
+    options: &QueryOptions,
+) -> Result<Vec<Value>> {
+    let sql = search_sql(table, options.paragraphs, selected.is_some());
+    let mut statement = connection.prepare_cached(&sql)?;
     let attempt = statement.query_map(
         params![query, selected, options.limit + 1, options.offset],
         |row| {
