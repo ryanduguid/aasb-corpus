@@ -1,3 +1,11 @@
+# v0.4.2
+
+Rebuild the index in a new snapshot directory, run `verify` and regenerate both AASB S2 checklists. Keep the earlier index for existing citations.
+
+Paragraph lookup now distinguishes amendment instructions from notes at the foot of a page. It also recognises underlined insertions, wrapped reference ranges and dates in worked examples. A repeated label can still refer to several passages. Use the PDF page to select the right one.
+
+Search ranks matches across the corpus before it prepares snippets. Version and standard filters still apply before pagination. The query syntax and ranking rules are unchanged. Corrected paragraph boundaries can change the order of results after a rebuild.
+
 # v0.4.1
 
 Rebuild in a new snapshot directory to correct paragraph boundaries. Keep the old index for citations and run `verify` on the new one. The source PDFs and page text stay unchanged.
