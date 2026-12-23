@@ -647,6 +647,9 @@ fn open(root: &Path) -> Result<Connection> {
     if !(1..=4).contains(&schema_version(&connection)?) {
         return Err("unsupported corpus schema".into());
     }
+    // Let SQLite read up to 256 MiB of this read-only snapshot through the
+    // OS page cache. The build connection never maps the file for writing.
+    connection.execute_batch("PRAGMA mmap_size=268435456;")?;
     Ok(connection)
 }
 
@@ -756,11 +759,12 @@ fn standard_key(value: &str) -> String {
 }
 
 fn matching_documents(connection: &Connection, options: &QueryOptions) -> Result<Vec<Value>> {
-    let mut statement = connection.prepare_cached(if options.version.is_some() {
+    let sql = if options.version.is_some() {
         "SELECT sha256,page_count,aliases,metadata FROM documents WHERE sha256=?1"
     } else {
         "SELECT sha256,page_count,aliases,metadata FROM documents ORDER BY sha256"
-    })?;
+    };
+    let mut statement = connection.prepare_cached(sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(options.version.iter()), |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -2678,6 +2682,17 @@ mod tests {
             assert!(hit["snippet"].as_str().unwrap().contains("[lease]"));
         }
         assert_eq!(results["next_offset"], 4);
+    }
+
+    #[test]
+    fn missing_documents_table_is_not_an_empty_catalogue() {
+        let connection = Connection::open_in_memory().unwrap();
+        let options = QueryOptions {
+            version: Some("a".repeat(64)),
+            ..Default::default()
+        };
+        let error = matching_documents(&connection, &options).unwrap_err();
+        assert!(error.to_string().contains("no such table: documents"));
     }
 
     #[test]
