@@ -1,3 +1,7 @@
+# v0.4.4
+
+Search an existing snapshot without rebuilding it. In a single version, exact and stemmed paragraph searches can now favour a closer match in query order when the fifth and sixth scores are nearly equal. The first 3 results, matching passages, citations and review flags stay the same.
+
 # v0.4.3
 
 Search an existing snapshot without rebuilding it. A version filter now looks up the selected document by its hash.

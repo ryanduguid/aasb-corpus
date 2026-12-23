@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -546,11 +546,11 @@ fn document_facts(connection: &Connection, sha: &str) -> Result<Option<(Value, V
     if schema_version(connection)? < 4 {
         return Ok(None);
     }
-    let attempt = connection.query_row(
-        "SELECT validity,reporting_tier FROM document_facts WHERE document_sha256=?1",
-        [sha],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    );
+    let attempt = connection
+        .prepare_cached(
+            "SELECT validity,reporting_tier FROM document_facts WHERE document_sha256=?1",
+        )?
+        .query_row([sha], |r| Ok((r.get(0)?, r.get(1)?)));
     let (validity, tier): (String, String) = attempt?;
     Ok(Some((
         serde_json::from_str(&validity)?,
@@ -618,7 +618,9 @@ fn cited_by(connection: &Connection, metadata: &[Value], label: &str) -> Result<
 }
 
 fn schema_version(connection: &Connection) -> Result<i64> {
-    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    Ok(connection
+        .prepare_cached("PRAGMA user_version")?
+        .query_row([], |row| row.get(0))?)
 }
 
 /// The refusal every command and MCP tool gives when `root` has no index, naming the
@@ -729,16 +731,18 @@ impl QueryOptions {
         if !remainder.is_empty() {
             return Err("each option requires a value".into());
         }
-        if !(1..=100).contains(&options.limit)
-            || options.offset < 0
-            || options
-                .offset
-                .checked_add(i64::from(options.limit))
-                .is_none()
+        options.validate()?;
+        Ok(options)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(1..=100).contains(&self.limit)
+            || self.offset < 0
+            || self.offset.checked_add(i64::from(self.limit)).is_none()
         {
             return Err("limit must be 1..100 and offset a non-negative supported integer".into());
         }
-        Ok(options)
+        Ok(())
     }
 
     fn filters(&self) -> Value {
@@ -758,12 +762,21 @@ fn standard_key(value: &str) -> String {
         .collect()
 }
 
+fn matches_standard(metadata: &[Value], wanted_key: &str) -> bool {
+    metadata.iter().any(|m| {
+        m["standard"]
+            .as_str()
+            .is_some_and(|s| standard_key(s) == wanted_key)
+    })
+}
+
 fn matching_documents(connection: &Connection, options: &QueryOptions) -> Result<Vec<Value>> {
     let sql = if options.version.is_some() {
         "SELECT sha256,page_count,aliases,metadata FROM documents WHERE sha256=?1"
     } else {
         "SELECT sha256,page_count,aliases,metadata FROM documents ORDER BY sha256"
     };
+    let wanted = options.standard.as_deref().map(standard_key);
     let mut statement = connection.prepare_cached(sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(options.version.iter()), |row| {
         Ok((
@@ -779,13 +792,10 @@ fn matching_documents(connection: &Connection, options: &QueryOptions) -> Result
         let (sha, count, aliases, metadata) = row?;
         version_exists = true;
         let metadata: Vec<Value> = serde_json::from_str(&metadata)?;
-        if options.standard.as_ref().is_some_and(|standard| {
-            !metadata.iter().any(|m| {
-                m["standard"]
-                    .as_str()
-                    .is_some_and(|s| standard_key(s) == standard_key(standard))
-            })
-        }) {
+        if wanted
+            .as_deref()
+            .is_some_and(|w| !matches_standard(&metadata, w))
+        {
             continue;
         }
         let mut document = json!({"document_sha256":sha,"page_count":count,
@@ -829,33 +839,191 @@ fn catalogue(connection: &Connection, options: &QueryOptions) -> Result<Value> {
     Ok(result)
 }
 
+#[derive(Default)]
+struct SearchCache {
+    schema_version: Option<i64>,
+    known_versions: std::collections::HashSet<String>,
+    pages: std::collections::HashMap<String, Option<(i64, i64)>>,
+    paragraphs: std::collections::HashMap<String, Option<(i64, i64)>>,
+    documents: std::collections::HashMap<String, (Value, Vec<Value>)>,
+    standards: std::collections::HashMap<String, String>,
+}
+
+fn cached_schema_version(connection: &Connection, cache: Option<&mut SearchCache>) -> Result<i64> {
+    if let Some(version) = cache.as_ref().and_then(|c| c.schema_version) {
+        return Ok(version);
+    }
+    let version = schema_version(connection)?;
+    if let Some(c) = cache {
+        c.schema_version = Some(version);
+    }
+    Ok(version)
+}
+
+fn selected_version(
+    connection: &Connection,
+    sha: &str,
+    standard: Option<&str>,
+    cache: Option<&mut SearchCache>,
+) -> Result<Option<String>> {
+    let Some(standard) = standard else {
+        if cache
+            .as_ref()
+            .is_some_and(|c| c.known_versions.contains(sha))
+        {
+            return Ok(Some(sha.to_owned()));
+        }
+        let mut statement = connection.prepare_cached("SELECT 1 FROM documents WHERE sha256=?1")?;
+        if !statement.exists([sha])? {
+            return Err("version is not present in this snapshot".into());
+        }
+        if let Some(c) = cache {
+            c.known_versions.insert(sha.to_owned());
+        }
+        return Ok(Some(sha.to_owned()));
+    };
+    let wanted = standard_key(standard);
+    if let Some((_, metadata)) = cache.as_ref().and_then(|c| c.documents.get(sha)) {
+        return Ok(matches_standard(metadata, &wanted).then(|| sha.to_owned()));
+    }
+    let mut statement =
+        connection.prepare_cached("SELECT metadata FROM documents WHERE sha256=?1")?;
+    let attempt = statement
+        .query_row([sha], |r| r.get::<_, String>(0))
+        .optional();
+    let Some(raw) = attempt? else {
+        return Err("version is not present in this snapshot".into());
+    };
+    let metadata: Vec<Value> = serde_json::from_str(&raw)?;
+    if let Some(c) = cache {
+        c.known_versions.insert(sha.to_owned());
+    }
+    Ok(matches_standard(&metadata, &wanted).then(|| sha.to_owned()))
+}
+
+fn selected_standard(
+    connection: &Connection,
+    standard: &str,
+    cache: Option<&mut SearchCache>,
+) -> Result<String> {
+    let wanted = standard_key(standard);
+    if let Some(cached) = cache.as_ref().and_then(|c| c.standards.get(&wanted)) {
+        return Ok(cached.clone());
+    }
+    let mut statement =
+        connection.prepare_cached("SELECT sha256,metadata FROM documents ORDER BY sha256")?;
+    let mut rows = statement.query([])?;
+    let mut shas = Vec::new();
+    while let Some(row) = rows.next()? {
+        let sha: String = row.get(0)?;
+        let matched = if let Some((_, meta)) = cache.as_ref().and_then(|c| c.documents.get(&sha)) {
+            matches_standard(meta, &wanted)
+        } else {
+            let meta: Vec<Value> = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            matches_standard(&meta, &wanted)
+        };
+        if matched {
+            shas.push(sha);
+        }
+    }
+    let encoded = serde_json::to_string(&shas)?;
+    // Bound the cache to standards present in the snapshot.
+    if !shas.is_empty()
+        && let Some(c) = cache
+    {
+        c.standards.insert(wanted, encoded.clone());
+    }
+    Ok(encoded)
+}
+
+fn selected_documents(
+    connection: &Connection,
+    options: &QueryOptions,
+    cache: Option<&mut SearchCache>,
+) -> Result<Option<String>> {
+    match (options.version.as_deref(), options.standard.as_deref()) {
+        (Some(sha), standard) => selected_version(connection, sha, standard, cache),
+        (None, Some(standard)) => selected_standard(connection, standard, cache).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn document_bounds(
+    connection: &Connection,
+    content: &str,
+    sha: &str,
+    cache: Option<&mut SearchCache>,
+) -> Result<Option<(i64, i64)>> {
+    let map = cache.map(|c| {
+        if content == "paragraphs" {
+            &mut c.paragraphs
+        } else {
+            &mut c.pages
+        }
+    });
+    if let Some(bounds) = map.as_ref().and_then(|m| m.get(sha)) {
+        return Ok(*bounds);
+    }
+    let sql = format!("SELECT min(id),max(id) FROM {content} WHERE document_sha256=?1");
+    let (lo, hi): (Option<i64>, Option<i64>) = connection
+        .prepare_cached(&sql)?
+        .query_row([sha], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let bounds = lo.zip(hi);
+    if let Some(m) = map {
+        m.insert(sha.to_owned(), bounds);
+    }
+    Ok(bounds)
+}
+
 fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Result<Value> {
+    search_with_cache(connection, query, options, None)
+}
+
+fn check_search_tables(
+    connection: &Connection,
+    options: &QueryOptions,
+    cache: Option<&mut SearchCache>,
+) -> Result<()> {
+    if options.stem || options.paragraphs {
+        let version = cached_schema_version(connection, cache)?;
+        if options.stem && version < 2 {
+            return Err("this index has no stem table; rebuild it as the README describes".into());
+        }
+        if options.paragraphs && version < 3 {
+            return Err(
+                "this index has no paragraph table; rebuild it as the README describes".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn search_with_cache(
+    connection: &Connection,
+    query: &str,
+    options: &QueryOptions,
+    mut cache: Option<&mut SearchCache>,
+) -> Result<Value> {
     if query.trim().is_empty() {
         return Err("search query must not be blank".into());
     }
-    let stem = options.stem;
-    if stem && schema_version(connection)? < 2 {
-        return Err("this index has no stem table; rebuild it as the README describes".into());
-    }
-    if options.paragraphs {
-        require_paragraph_table(connection)?;
-    }
+    check_search_tables(connection, options, cache.as_deref_mut())?;
     let unit = if options.paragraphs {
         "paragraphs"
     } else {
         "pages"
     };
-    let table = format!("{unit}_{}", if stem { "stem" } else { "fts" });
-    let selected = if options.standard.is_some() || options.version.is_some() {
-        let documents: Vec<_> = matching_documents(connection, options)?
-            .into_iter()
-            .map(|document| document["document_sha256"].clone())
-            .collect();
-        Some(serde_json::to_string(&documents)?)
-    } else {
-        None
-    };
-    let mut hits = search_hits(connection, &table, query, selected.as_deref(), options)?;
+    let table = format!("{unit}_{}", if options.stem { "stem" } else { "fts" });
+    let selected = selected_documents(connection, options, cache.as_deref_mut())?;
+    let mut hits = search_hits(
+        connection,
+        unit,
+        &table,
+        query,
+        selected.as_deref(),
+        options,
+        cache,
+    )?;
     let has_more = hits.len() > options.limit as usize;
     hits.truncate(options.limit as usize);
     let mut result = json!({"query":query,"results":hits,"limit":options.limit,"offset":options.offset,
@@ -868,7 +1036,7 @@ fn search(connection: &Connection, query: &str, options: &QueryOptions) -> Resul
     if options.paragraphs {
         result["paragraphs"] = json!(true);
     }
-    if stem {
+    if options.stem {
         result["stemmed"] = json!(true);
         result["stem_boundary"] = json!(
             "Stemmed hits match word forms, not the query's words. Check any quotation with verify-quote."
@@ -946,57 +1114,66 @@ struct HitRow {
     page: u32,
     snippet: String,
     detail: String,
+    ordinal: i64,
     needs_review: bool,
-    aliases: String,
-    metadata: String,
 }
 
-fn build_search_hit(connection: &Connection, row: HitRow, options: &QueryOptions) -> Result<Value> {
-    let version_metadata: Vec<Value> = serde_json::from_str(&row.metadata)?;
+fn build_search_hit(
+    connection: &Connection,
+    row: HitRow,
+    sources: &Value,
+    version_metadata: &[Value],
+    options: &QueryOptions,
+) -> Result<Value> {
     let mut hit = json!({"document_sha256":row.sha,"pdf_page":row.page,"snippet":row.snippet,
         "needs_review":row.needs_review,
-        "sources":serde_json::from_str::<Value>(&row.aliases)?,"version_metadata":&version_metadata});
+        "sources":sources,"version_metadata":version_metadata});
     if options.paragraphs {
-        let detail: Value = serde_json::from_str(&row.detail)?;
-        hit["paragraph"] = detail[0].clone();
-        hit["ordinal"] = detail[1].clone();
+        hit["paragraph"] = json!(row.detail);
+        hit["ordinal"] = json!(row.ordinal);
     } else {
         hit["provenance"] = json!(row.detail);
     }
     if let Some(day) = options.as_at.as_deref() {
-        attach_dated_validity(connection, &row.sha, &version_metadata, day, &mut hit)?;
+        attach_dated_validity(connection, &row.sha, version_metadata, day, &mut hit)?;
     }
     Ok(hit)
 }
 
-fn search_sql(table: &str, paragraphs: bool, filtered: bool) -> String {
+fn search_sql(table: &str, options: &QueryOptions, compare: bool) -> String {
     // Paragraph hits name their label and position; page hits their provenance.
-    let (content, page, detail, position) = if paragraphs {
-        (
-            "paragraphs",
-            "p.pdf_page",
-            "json_array(p.label,p.ordinal)",
-            "p.ordinal",
-        )
+    let (content, page, detail, position) = if options.paragraphs {
+        ("paragraphs", "p.pdf_page", "p.label,p.ordinal", "p.ordinal")
     } else {
-        ("pages", "p.page", "p.provenance", "p.page")
+        ("pages", "p.page", "p.provenance,0", "p.page")
     };
     let fields = format!(
         "p.document_sha256,{page},
         snippet({table},0,'[',']',' … ',40),{detail},p.needs_review,d.aliases,d.metadata"
     );
-    // A version filter already narrows the results. Avoid a second FTS lookup.
-    if filtered {
-        let body = if table == "paragraphs_stem" {
-            ",p.text"
+    if options.version.is_some() || options.standard.is_some() {
+        let body = if compare {
+            format!(",p.text,bm25({table}) AS score")
         } else {
-            ""
+            String::new()
+        };
+        let order = if compare {
+            "score".to_owned()
+        } else {
+            format!("bm25({table})")
+        };
+        // Limit FTS to the document's row range passed as ?5 and ?6. The hash
+        // still excludes unrelated rows in snapshots where documents are interleaved.
+        let filter = if options.version.is_some() {
+            format!("p.document_sha256=?2 AND {table}.rowid BETWEEN ?5 AND ?6")
+        } else {
+            "p.document_sha256 IN (SELECT value FROM json_each(?2))".to_owned()
         };
         return format!(
             "SELECT {fields}{body} FROM {table} JOIN {content} p ON p.id={table}.rowid
             JOIN documents d ON d.sha256=p.document_sha256
-            WHERE {table} MATCH ?1 AND p.document_sha256 IN (SELECT value FROM json_each(?2))
-            ORDER BY bm25({table}),p.document_sha256,{position} LIMIT ?3 OFFSET ?4"
+            WHERE {table} MATCH ?1 AND {filter}
+            ORDER BY {order},p.document_sha256,{position} LIMIT ?3 OFFSET ?4"
         );
     }
     // Rank narrow rows first. Keep the second MATCH on the selected rowids
@@ -1017,15 +1194,20 @@ fn search_sql(table: &str, paragraphs: bool, filtered: bool) -> String {
 }
 
 const PROTECTED_HITS: usize = 3;
+const SHORTLIST: usize = 5;
 const MAX_ORDER_TERMS: usize = 8;
 
-// Only compare wording for short, plain stemmed queries within one version.
+// Only compare wording for short, plain queries within one version.
 fn order_terms<'a>(query: &'a str, options: &QueryOptions) -> Option<Vec<&'a str>> {
-    if !options.stem
-        || !options.paragraphs
+    let (start, end) = if options.stem {
+        (PROTECTED_HITS, DEFAULT_SEARCH_LIMIT as usize)
+    } else {
+        (SHORTLIST - 1, SHORTLIST + 1)
+    };
+    if !options.paragraphs
         || options.version.is_none()
-        || options.offset >= i64::from(DEFAULT_SEARCH_LIMIT)
-        || options.offset + i64::from(options.limit) <= PROTECTED_HITS as i64
+        || options.offset >= end as i64
+        || options.offset + i64::from(options.limit) <= start as i64
     {
         return None;
     }
@@ -1045,82 +1227,209 @@ fn order_terms<'a>(query: &'a str, options: &QueryOptions) -> Option<Vec<&'a str
 #[derive(Debug, PartialEq, Eq)]
 enum Wording {
     StemOnly,
-    Literal,
-    InOrder,
+    Literal(usize),
+    InOrder(usize),
 }
 
 fn wording(text: &str, terms: &[&str]) -> Wording {
-    let mut positions = [usize::MAX; MAX_ORDER_TERMS];
-    let first = &mut positions[..terms.len()];
-    for (pos, word) in text.split(|ch: char| !ch.is_alphanumeric()).enumerate() {
-        if let Some(index) = terms
-            .iter()
-            .position(|term| term.eq_ignore_ascii_case(word))
+    let mut first_mask = 0u32;
+    for term in terms {
+        first_mask |= 1u32 << ((term.as_bytes()[0] | 0x20) - b'a');
+    }
+    let mut seen = [false; MAX_ORDER_TERMS];
+    let mut found = 0;
+    let mut start = 0;
+    let mut ordered = true;
+    let words = text.split(|ch: char| !ch.is_alphanumeric());
+    for (pos, word) in words.filter(|s| !s.is_empty()).enumerate() {
+        let b0 = word.as_bytes()[0] | 0x20;
+        if b0.is_ascii_lowercase()
+            && (first_mask & (1u32 << (b0 - b'a'))) != 0
+            && let Some(index) = terms
+                .iter()
+                .position(|term| term.eq_ignore_ascii_case(word))
+            && !seen[index]
         {
-            first[index] = first[index].min(pos);
+            if found == 0 {
+                start = pos;
+            }
+            seen[index] = true;
+            ordered &= index == found;
+            found += 1;
+            if found == terms.len() {
+                return if ordered {
+                    Wording::InOrder(pos - start)
+                } else {
+                    Wording::Literal(pos - start)
+                };
+            }
         }
     }
-    if first.contains(&usize::MAX) {
-        Wording::StemOnly
-    } else if first.is_sorted() {
-        Wording::InOrder
-    } else {
-        Wording::Literal
-    }
+    Wording::StemOnly
 }
 
-// Keep the leading results and never demote a paragraph with all the words.
 fn wording_swap(matches: &[Wording]) -> Option<(usize, usize)> {
     let preferred = matches
         .iter()
-        .position(|m| *m == Wording::InOrder)
-        .or_else(|| matches.iter().position(|m| *m == Wording::Literal))?;
+        .position(|m| matches!(m, Wording::InOrder(_)))
+        .or_else(|| {
+            matches
+                .iter()
+                .position(|m| matches!(m, Wording::Literal(_)))
+        })?;
     let earlier = (PROTECTED_HITS..preferred).find(|&i| matches[i] == Wording::StemOnly)?;
     Some((earlier, preferred))
 }
 
+fn close_score([fifth, sixth]: [f64; 2]) -> bool {
+    fifth > sixth && sixth >= 0.995 * fifth
+}
+
+// Compare the spans of the first occurrences at the shortlist boundary.
+// Equal scores retain source order.
+fn near_tie(pair: &[Wording], scores: [f64; 2]) -> bool {
+    use Wording::{InOrder, Literal};
+    close_score(scores)
+        && matches!(
+            pair,
+            [Literal(wide) | InOrder(wide), InOrder(narrow)] if narrow < wide
+        )
+}
+
+struct SearchWindow {
+    sql_offset: i64,
+    skip: i64,
+    window: usize,
+    fifth: usize,
+    limit: i64,
+}
+
+fn search_window(options: &QueryOptions, compare: bool) -> SearchWindow {
+    // Rank the same window for every page size. Stemmed queries check rows
+    // 0..20; exact queries only need rows 4 and 5, so keep the SQL offset up to 4.
+    let (sql_offset, skip, window, fifth) = match (compare, options.stem) {
+        (true, true) => (
+            0,
+            options.offset,
+            DEFAULT_SEARCH_LIMIT as usize,
+            SHORTLIST - 1,
+        ),
+        (true, false) => {
+            let start = options.offset.min((SHORTLIST - 1) as i64);
+            let fifth = (SHORTLIST - 1) - start as usize;
+            (start, options.offset - start, fifth + 2, fifth)
+        }
+        (false, _) => (options.offset, 0, 0, 0),
+    };
+    let mut limit = i64::from(options.limit) + 1 + skip;
+    if compare && options.stem {
+        limit = limit.max(window as i64);
+    }
+    SearchWindow {
+        sql_offset,
+        skip,
+        window,
+        fifth,
+        limit,
+    }
+}
+
+fn read_hit_row(
+    row: &rusqlite::Row<'_>,
+    docs: &mut std::collections::HashMap<String, (Value, Vec<Value>)>,
+) -> Result<HitRow> {
+    let sha: String = row.get(0)?;
+    if !docs.contains_key(&sha) {
+        let aliases: Value = serde_json::from_str(row.get_ref(6)?.as_str()?)?;
+        let metadata: Vec<Value> = serde_json::from_str(row.get_ref(7)?.as_str()?)?;
+        docs.insert(sha.clone(), (aliases, metadata));
+    }
+    Ok(HitRow {
+        sha,
+        page: row.get(1)?,
+        snippet: row.get(2)?,
+        detail: row.get(3)?,
+        ordinal: row.get(4)?,
+        needs_review: row.get(5)?,
+    })
+}
+
+fn reorder_hits(
+    hits: &mut [HitRow],
+    matches: &[Wording],
+    scores: [f64; 2],
+    fifth: usize,
+    stem: bool,
+) {
+    if stem && let Some((earlier, preferred)) = wording_swap(matches) {
+        hits.swap(earlier, preferred);
+    } else if near_tie(matches.get(fifth..=fifth + 1).unwrap_or(&[]), scores) {
+        hits.swap(fifth, fifth + 1);
+    }
+}
+
+fn record_wording(
+    row: &rusqlite::Row<'_>,
+    words: &[&str],
+    w: &SearchWindow,
+    stem: bool,
+    scores: &mut [f64; 2],
+    matches: &mut Vec<Wording>,
+) -> Result<()> {
+    let i = matches.len();
+    if i == w.fifth || i == w.fifth + 1 {
+        scores[i - w.fifth] = -row.get::<_, f64>(9)?;
+    }
+    let needed = stem || i == w.fifth || (i == w.fifth + 1 && close_score(*scores));
+    matches.push(if needed {
+        wording(row.get_ref(8)?.as_str()?, words)
+    } else {
+        Wording::StemOnly
+    });
+    Ok(())
+}
+
 fn search_hits(
     connection: &Connection,
+    content: &str,
     table: &str,
     query: &str,
     selected: Option<&str>,
     options: &QueryOptions,
+    mut cache: Option<&mut SearchCache>,
 ) -> Result<Vec<Value>> {
-    let sql = search_sql(table, options.paragraphs, selected.is_some());
-    let mut statement = connection.prepare_cached(&sql)?;
     let terms = order_terms(query, options);
-    // Rank the same first window for every page size, then apply the offset.
-    let skip = if terms.is_some() { options.offset } else { 0 };
-    let mut limit = i64::from(options.limit) + 1 + skip;
-    if terms.is_some() {
-        limit = limit.max(i64::from(DEFAULT_SEARCH_LIMIT));
-    }
-    let mut rows = statement.query(params![query, selected, limit, options.offset - skip])?;
-    let mut hits = Vec::new();
-    let mut matches = Vec::new();
+    let mut statement = connection.prepare_cached(&search_sql(table, options, terms.is_some()))?;
+    let w = search_window(options, terms.is_some());
+    let bounds = match selected.filter(|_| options.version.is_some()) {
+        Some(sha) => document_bounds(connection, content, sha, cache.as_deref_mut())?,
+        None => None,
+    };
+    let mut local_docs = std::collections::HashMap::new();
+    let docs = cache.map_or(&mut local_docs, |c| &mut c.documents);
+    let mut rows = if options.version.is_some() {
+        let (lo, hi) = bounds.unzip();
+        statement.query(params![query, selected, w.limit, w.sql_offset, lo, hi])?
+    } else {
+        statement.query(params![query, selected, w.limit, w.sql_offset])?
+    };
+    let (mut hits, mut matches, mut scores) = (Vec::new(), Vec::new(), [0.0; 2]);
     while let Some(row) = rows.next()? {
         if let Some(words) = &terms
-            && hits.len() < DEFAULT_SEARCH_LIMIT as usize
+            && hits.len() < w.window
         {
-            matches.push(wording(row.get_ref(7)?.as_str()?, words));
+            record_wording(row, words, &w, options.stem, &mut scores, &mut matches)?;
         }
-        hits.push(HitRow {
-            sha: row.get(0)?,
-            page: row.get(1)?,
-            snippet: row.get(2)?,
-            detail: row.get(3)?,
-            needs_review: row.get(4)?,
-            aliases: row.get(5)?,
-            metadata: row.get(6)?,
-        });
+        hits.push(read_hit_row(row, docs)?);
     }
-    if let Some((earlier, preferred)) = wording_swap(&matches) {
-        hits.swap(earlier, preferred);
-    }
+    reorder_hits(&mut hits, &matches, scores, w.fifth, options.stem);
     hits.into_iter()
-        .skip(usize::try_from(skip)?)
+        .skip(usize::try_from(w.skip)?)
         .take(options.limit as usize + 1)
-        .map(|row| build_search_hit(connection, row, options))
+        .map(|row| {
+            let (sources, metadata) = &docs[&row.sha];
+            build_search_hit(connection, row, sources, metadata, options)
+        })
         .collect()
 }
 
@@ -2570,8 +2879,8 @@ mod tests {
         }
         let words = order_terms("Cash  flow\tinvesting", &options).unwrap();
         assert_eq!(
-            wording("cash and cash FLOW from investing.", &words),
-            Wording::InOrder
+            wording("26 cash and cash FLOW from investing.", &words),
+            Wording::InOrder(5)
         );
         assert_eq!(
             wording("flows, cashflow and investing", &words),
@@ -2579,7 +2888,7 @@ mod tests {
         );
         assert_eq!(
             wording("Flow then cash flow from investing", &words),
-            Wording::Literal
+            Wording::Literal(5)
         );
     }
 
@@ -2587,14 +2896,140 @@ mod tests {
     fn wording_prefers_query_order_without_displacing_literal_hits() {
         use Wording::{InOrder, Literal, StemOnly};
         let mut matches = [
-            StemOnly, StemOnly, StemOnly, Literal, StemOnly, Literal, InOrder,
+            StemOnly,
+            StemOnly,
+            StemOnly,
+            Literal(4),
+            StemOnly,
+            Literal(4),
+            InOrder(4),
         ];
         assert_eq!(wording_swap(&matches), Some((4, 6)));
         assert_eq!(wording_swap(&matches[..6]), None);
         matches[3] = StemOnly;
         assert_eq!(wording_swap(&matches[..6]), Some((3, 5)));
-        matches[0] = InOrder;
+        matches[0] = InOrder(4);
         assert_eq!(wording_swap(&matches), None);
+    }
+
+    #[test]
+    fn shortlist_requires_a_tighter_ordered_match_and_a_small_score_gap() {
+        use Wording::{InOrder, Literal};
+        let mut pair = [InOrder(10), InOrder(9)];
+        assert!(near_tie(&pair, [200.0, 199.0]));
+        assert!(!near_tie(&pair, [200.0, 198.9]));
+        assert!(!near_tie(&pair, [200.0, 200.0]));
+        assert!(!near_tie(&pair[..1], [200.0, 199.0]));
+        pair[0] = Literal(12);
+        assert!(near_tie(&pair, [200.0, 199.0]));
+        pair[1] = InOrder(12);
+        assert!(!near_tie(&pair, [200.0, 199.0]));
+        pair[1] = Literal(4);
+        assert!(!near_tie(&pair, [200.0, 199.0]));
+    }
+
+    #[test]
+    fn document_bounds_cache_pages_paragraphs_and_empty_documents() {
+        let connection = search_fixture();
+        let empty = "e".repeat(64);
+        connection
+            .execute("INSERT INTO documents VALUES(?1,0,'[]','[]',?1)", [&empty])
+            .unwrap();
+        let sha = "a".repeat(64);
+        let mut cache = SearchCache::default();
+        let page_bounds = document_bounds(&connection, "pages", &sha, Some(&mut cache)).unwrap();
+        assert!(page_bounds.is_some());
+        assert_eq!(cache.pages.get(&sha).copied(), Some(page_bounds));
+        assert_eq!(
+            document_bounds(&connection, "pages", &sha, Some(&mut cache)).unwrap(),
+            page_bounds
+        );
+        let para_bounds =
+            document_bounds(&connection, "paragraphs", &sha, Some(&mut cache)).unwrap();
+        assert!(para_bounds.is_some());
+        assert_eq!(
+            document_bounds(&connection, "paragraphs", &sha, Some(&mut cache)).unwrap(),
+            para_bounds
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                document_bounds(&connection, "paragraphs", &empty, Some(&mut cache)).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn search_cache_covers_version_and_standard_lookups() {
+        let connection = search_fixture();
+        let rebuild = "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')";
+        connection.execute(rebuild, []).unwrap();
+        let (sha, doc_b) = ("a".repeat(64), "b".repeat(64));
+        let mut cache = SearchCache::default();
+        let run = |o: &QueryOptions, c: &mut SearchCache| {
+            search_with_cache(&connection, "lease", o, Some(c)).unwrap()
+        };
+        let mut opts = QueryOptions {
+            paragraphs: true,
+            stem: true,
+            version: Some(sha.clone()),
+            ..Default::default()
+        };
+        let first = run(&opts, &mut cache);
+        assert_eq!(cache.schema_version, Some(4));
+        assert!(cache.known_versions.contains(&sha) && cache.documents.contains_key(&sha));
+        assert_eq!(first, run(&opts, &mut cache));
+        opts.standard = Some("AASB 16".into());
+        assert_eq!(run(&opts, &mut cache)["results"], json!([]));
+        opts.version = Some(doc_b.clone());
+        let b_miss = run(&opts, &mut cache);
+        assert_eq!(b_miss["results"][0]["document_sha256"], doc_b);
+        assert_eq!(b_miss, run(&opts, &mut cache));
+        opts.version = None;
+        opts.standard = Some("aasb16".into());
+        let std_miss = run(&opts, &mut cache);
+        assert!(cache.standards.contains_key("AASB16"));
+        assert_eq!(std_miss, run(&opts, &mut cache));
+        opts.standard = Some("AASB 999".into());
+        assert_eq!(run(&opts, &mut cache)["results"], json!([]));
+        assert!(!cache.standards.contains_key("AASB999"));
+    }
+
+    #[test]
+    fn search_cache_reports_missing_versions_empty_docs_and_missing_tables() {
+        let connection = search_fixture();
+        let rebuild = "INSERT INTO paragraphs_stem(paragraphs_stem) VALUES('rebuild')";
+        connection.execute(rebuild, []).unwrap();
+        let empty = "e".repeat(64);
+        connection
+            .execute("INSERT INTO documents VALUES(?1,0,'[]','[]',?1)", [&empty])
+            .unwrap();
+        let mut cache = SearchCache::default();
+        let mut opts = QueryOptions {
+            paragraphs: true,
+            stem: true,
+            version: Some("f".repeat(64)),
+            ..Default::default()
+        };
+        for standard in [Some("AASB 16".into()), None] {
+            opts.standard = standard;
+            let err = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap_err();
+            assert_eq!(err.to_string(), "version is not present in this snapshot");
+        }
+        assert!(catalogue(&connection, &opts).is_err());
+        opts.version = Some(empty);
+        let empty_res = search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap();
+        assert_eq!(empty_res["results"], json!([]));
+        let missing_docs = Connection::open_in_memory().unwrap();
+        for standard in [None, Some("AASB 16".into())] {
+            let missing = QueryOptions {
+                version: Some("a".repeat(64)),
+                standard,
+                ..Default::default()
+            };
+            let err = selected_documents(&missing_docs, &missing, None).unwrap_err();
+            assert!(err.to_string().contains("no such table: documents"));
+        }
     }
 
     fn ordered_paragraph_fixture() -> (Connection, String) {
@@ -2617,6 +3052,86 @@ mod tests {
         }
         finish_tables(&connection, &json!({})).unwrap();
         (connection, sha)
+    }
+
+    fn assert_shortlist_slices(
+        connection: &Connection,
+        sha: &str,
+        query: &str,
+        stem: bool,
+        all: &Value,
+    ) {
+        let mut options = QueryOptions {
+            paragraphs: true,
+            stem,
+            version: Some(sha.to_owned()),
+            ..Default::default()
+        };
+        for (offset, limit) in [(3, 2), (4, 1), (4, 2), (5, 1)] {
+            options.offset = offset;
+            options.limit = limit;
+            let slice = search(connection, query, &options).unwrap();
+            let start = offset as usize;
+            let end = (start + limit as usize).min(6);
+            assert_eq!(
+                slice["results"].as_array().unwrap(),
+                &all["results"].as_array().unwrap()[start..end],
+                "stem={stem} offset={offset} limit={limit}"
+            );
+            assert_eq!(slice["has_more"], end < 6);
+        }
+    }
+
+    #[test]
+    fn close_paragraphs_cross_the_page_boundary_within_one_version() {
+        let connection = Connection::open_in_memory().unwrap();
+        schema(&connection).unwrap();
+        let (sha, other) = ("a".repeat(64), "b".repeat(64));
+        for hash in [&sha, &other] {
+            connection
+                .execute("INSERT INTO documents VALUES(?1,1,'[]','[]',?1)", [hash])
+                .unwrap();
+        }
+        // Put another document inside the row range. The final paragraph
+        // is one word longer but introduces the query words together.
+        let padding = "ordinary ".repeat(120);
+        for i in 0..7 {
+            let (hash, text) = match i {
+                1 => (&other, "cash flow investing".to_owned()),
+                6 => (&sha, format!("cash flow investing extra {padding}")),
+                _ => (&sha, format!("cash {padding}flow investing")),
+            };
+            connection.execute(
+                "INSERT INTO paragraphs(document_sha256,ordinal,label,pdf_page,needs_review,candidate,text)
+                 VALUES(?1,?2,?2,1,0,'{}',?3)", params![hash,i,text]
+            ).unwrap();
+        }
+        finish_tables(&connection, &json!({})).unwrap();
+        let query = "cash flow investing";
+        for stem in [false, true] {
+            let mut options = QueryOptions {
+                paragraphs: true,
+                stem,
+                version: Some(sha.clone()),
+                limit: 5,
+                ..Default::default()
+            };
+            let first = search(&connection, query, &options).unwrap();
+            assert_eq!(first["results"][4]["ordinal"], 6);
+            assert_eq!(first["next_offset"], 5);
+            options.offset = 5;
+            let next = search(&connection, query, &options).unwrap();
+            assert_eq!(next["results"][0]["ordinal"], 5);
+            assert_eq!(next["has_more"], false);
+            options.offset = 0;
+            options.limit = 6;
+            let all = search(&connection, query, &options).unwrap();
+            assert_eq!(all["results"][4], first["results"][4]);
+            assert_eq!(all["results"][5], next["results"][0]);
+            let reversed = search(&connection, "investing flow cash", &options).unwrap();
+            assert_eq!(reversed["results"][4]["ordinal"], 5);
+            assert_shortlist_slices(&connection, &sha, query, stem, &all);
+        }
     }
 
     #[test]

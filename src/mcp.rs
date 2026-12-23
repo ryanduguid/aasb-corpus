@@ -7,8 +7,8 @@
 //! refused. Nothing is written to stderr whilst serving, so no page text reaches
 //! a log.
 use super::{
-    QueryOptions, Result, catalogue, checklist, open, page, paragraph, paragraph_options,
-    parse_as_at, search, snapshot_missing, stats, verify_quote,
+    QueryOptions, Result, SearchCache, catalogue, checklist, open, page, paragraph,
+    paragraph_options, parse_as_at, search_with_cache, snapshot_missing, stats, verify_quote,
 };
 use aasb_corpus::{MAX_LINE, Next, next_line};
 use serde_json::{Map, Value, json};
@@ -19,6 +19,16 @@ use std::path::Path;
 /// 2025-03-26 is left out: it requires accepting JSON-RPC batches, which this
 /// server refuses.
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
+const TOOL_NAMES: [&str; 8] = [
+    "search_aasb_pages",
+    "list_aasb_documents",
+    "read_aasb_paragraph",
+    "verify_aasb_quote",
+    "read_aasb_page",
+    "get_aasb_stats",
+    "list_aasb_s2_requirements",
+    "check_aasb_gap_analysis",
+];
 
 fn tools() -> Value {
     let filters = json!({
@@ -131,25 +141,31 @@ fn required<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str>
         .ok_or_else(|| format!("missing argument: {key}").into())
 }
 
-/// The filters as the command line spells them, so both share one validation.
+/// Parses the common filter arguments directly, sharing `QueryOptions::validate` with the CLI.
 fn options(arguments: &Map<String, Value>) -> Result<QueryOptions> {
-    let mut words = Vec::new();
-    for (key, flag) in [
-        ("standard", "--standard"),
-        ("version", "--version"),
-        ("as_at", "--as-at"),
-        ("limit", "--limit"),
-        ("offset", "--offset"),
-    ] {
-        match arguments.get(key) {
-            Some(Value::String(text)) => words.extend([flag.into(), text.clone()]),
-            Some(number @ Value::Number(_)) => {
-                words.extend([flag.into(), number.to_string()]);
-            }
-            _ => {}
+    const RANGE: &str = "limit must be 1..100 and offset a non-negative supported integer";
+    let mut options = QueryOptions::default();
+    if let Some(text) = arguments.get("standard").and_then(Value::as_str) {
+        if text.trim().is_empty() {
+            return Err("invalid option: --standard".into());
         }
+        options.standard = Some(text.to_owned());
     }
-    QueryOptions::parse(&words)
+    if let Some(text) = arguments.get("version").and_then(Value::as_str) {
+        super::valid_sha(text)?;
+        options.version = Some(text.to_owned());
+    }
+    if let Some(text) = arguments.get("as_at").and_then(Value::as_str) {
+        options.as_at = Some(parse_as_at(text)?);
+    }
+    if let Some(n) = arguments.get("limit").and_then(Value::as_u64) {
+        options.limit = u32::try_from(n).map_err(|_| RANGE)?;
+    }
+    if let Some(n) = arguments.get("offset").and_then(Value::as_u64) {
+        options.offset = i64::try_from(n).map_err(|_| RANGE)?;
+    }
+    options.validate()?;
+    Ok(options)
 }
 
 fn optional_as_at(arguments: &Map<String, Value>) -> Result<Option<String>> {
@@ -200,6 +216,7 @@ fn gap_analysis(connection: &rusqlite::Connection, call: &Value) -> Result<Value
 fn call_tool(
     root: &Path,
     connection: &rusqlite::Connection,
+    cache: &mut SearchCache,
     name: &str,
     call: &Value,
 ) -> Result<Value> {
@@ -218,7 +235,7 @@ fn call_tool(
                 .get("paragraphs")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            search(connection, required(&a, "query")?, &options)
+            search_with_cache(connection, required(&a, "query")?, &options, Some(cache))
         }
         "list_aasb_documents" => {
             let a = arguments(call, &["standard", "version", "as_at"], &PAGING, &[])?;
@@ -271,7 +288,7 @@ fn other_tool(connection: &rusqlite::Connection, name: &str, call: &Value) -> Re
             let a = arguments(call, &["document_sha256"], &[], &[])?;
             checklist::checklist(connection, required(&a, "document_sha256")?)
         }
-        // `reply` has already refused every name `tools()` does not list, so the last tool
+        // `reply` has already refused every name not in `TOOL_NAMES`, so the last tool
         // takes whatever remains.
         _ => gap_analysis(connection, call),
     }
@@ -280,7 +297,7 @@ fn other_tool(connection: &rusqlite::Connection, name: &str, call: &Value) -> Re
 /// The reply to one request: `Ok(result)` or `Err((code, message))`.
 fn reply(
     root: &Path,
-    connection: &mut Option<rusqlite::Connection>,
+    state: &mut Option<(rusqlite::Connection, SearchCache)>,
     method: &str,
     params: &Value,
 ) -> std::result::Result<Value, (i64, String)> {
@@ -301,20 +318,17 @@ fn reply(
         "tools/list" => Ok(json!({"tools": tools()})),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            if !tools()
-                .as_array()
-                .is_some_and(|t| t.iter().any(|tool| tool["name"] == name))
-            {
+            if !TOOL_NAMES.contains(&name) {
                 return Err((-32602, format!("unknown tool: {name}")));
             }
             // A refused or failed call is a tool result, so the model can correct it.
-            let outcome = match connection {
-                Some(connection) => call_tool(root, connection, name, params),
+            let outcome = match state {
+                Some((connection, cache)) => call_tool(root, connection, cache, name, params),
                 // An unbuilt snapshot is opened on the first call after it is built and cached;
                 // until then every tool returns the `snapshot_missing` guidance.
                 None => open(root).and_then(|opened| {
-                    let conn = connection.insert(opened);
-                    call_tool(root, conn, name, params)
+                    let (conn, cache) = state.insert((opened, SearchCache::default()));
+                    call_tool(root, conn, cache, name, params)
                 }),
             };
             Ok(match outcome {
@@ -332,7 +346,7 @@ fn reply(
 /// Parses one JSON-RPC message line and returns its reply, or `None` for a notification.
 fn dispatch_line(
     root: &Path,
-    connection: &mut Option<rusqlite::Connection>,
+    state: &mut Option<(rusqlite::Connection, SearchCache)>,
     line: &[u8],
 ) -> Option<Value> {
     let Ok(message) = serde_json::from_slice::<Value>(line) else {
@@ -351,7 +365,7 @@ fn dispatch_line(
             if valid_id.is_some() && message.get("jsonrpc") == Some(&json!("2.0")) =>
         {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            Some(match reply(root, connection, method, &params) {
+            Some(match reply(root, state, method, &params) {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 Err((code, text)) => {
                     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
@@ -368,7 +382,9 @@ fn dispatch_line(
 /// Serve requests from stdin until it closes.
 pub fn serve(root: &Path) -> Result<()> {
     let ready = snapshot_missing(root).is_none();
-    let mut connection = ready.then(|| open(root)).transpose()?;
+    let mut state = ready
+        .then(|| open(root).map(|c| (c, SearchCache::default())))
+        .transpose()?;
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut line = Vec::new();
@@ -387,9 +403,63 @@ pub fn serve(root: &Path) -> Result<()> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if let Some(response) = dispatch_line(root, &mut connection, &line) {
+        if let Some(response) = dispatch_line(root, &mut state, &line) {
             writeln!(stdout, "{response}")?;
             stdout.flush()?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_names_match_schema_order() {
+        let names: Vec<_> = tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, TOOL_NAMES);
+    }
+
+    #[test]
+    fn options_parse_directly_and_enforce_bounds() {
+        let sha = "a".repeat(64);
+        let full: Map<String, Value> = serde_json::from_value(json!({
+            "standard": "AASB 16",
+            "version": sha,
+            "as_at": "2027-06-01",
+            "limit": 5,
+            "offset": 4
+        }))
+        .unwrap();
+        let parsed = options(&full).unwrap();
+        assert_eq!(parsed.standard.as_deref(), Some("AASB 16"));
+        assert_eq!(parsed.version.as_deref(), Some(sha.as_str()));
+        assert_eq!(parsed.as_at.as_deref(), Some("2027-06-01"));
+        assert_eq!((parsed.limit, parsed.offset), (5, 4));
+
+        for (args, needle) in [
+            (json!({"standard": " "}), "invalid option: --standard"),
+            (json!({"limit": 0}), "limit must be 1..100"),
+            (
+                json!({"limit": u64::from(u32::MAX) + 1}),
+                "limit must be 1..100",
+            ),
+            (
+                json!({"offset": (i64::MAX as u64) + 1}),
+                "limit must be 1..100",
+            ),
+            (json!({"offset": i64::MAX}), "limit must be 1..100"),
+        ] {
+            let map: Map<String, Value> = serde_json::from_value(args).unwrap();
+            assert!(
+                options(&map).unwrap_err().to_string().contains(needle),
+                "{map:?}"
+            );
         }
     }
 }
