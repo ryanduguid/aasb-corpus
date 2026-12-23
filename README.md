@@ -36,15 +36,15 @@ Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attach
 
 ### Download a release binary
 
-With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download and verify the archive for your platform. These commands install v0.4.1 on Linux x86_64.
+With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download and verify the archive for your platform. These commands install v0.4.2 on Linux x86_64.
 
 ```sh
-gh release download v0.4.1 --repo ryanduguid/aasb-corpus \
-  --pattern 'aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
+gh release download v0.4.2 --repo ryanduguid/aasb-corpus \
+  --pattern 'aasb-corpus-0.4.2-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify aasb-corpus-0.4.2-x86_64-unknown-linux-musl.tar.gz \
   --repo ryanduguid/aasb-corpus --signer-repo ryanduguid/release-policy
-tar -xzf aasb-corpus-0.4.1-x86_64-unknown-linux-musl.tar.gz aasb-corpus
+tar -xzf aasb-corpus-0.4.2-x86_64-unknown-linux-musl.tar.gz aasb-corpus
 ```
 
 The provenance is signed by a release workflow in `ryanduguid/release-policy`, so `--repo` alone fails; `--signer-repo` names it. Windows archives are `.zip` files holding `aasb-corpus.exe`. Move the executable to a directory on your `PATH`.
@@ -84,14 +84,19 @@ Point an MCP client at the snapshot directory:
 
 ## Current local snapshot
 
-To apply the paragraph fixes in v0.4.1, copy `source/`, `extracted/`,
+To apply the paragraph fixes in v0.4.2, copy `source/`, `extracted/`,
 `catalogue.json` and any `second-reader/` folder to a new snapshot directory.
 Run `aasb-corpus build <new-directory>`, then `aasb-corpus verify <new-directory>`.
-Keep the earlier index with its citations. The page text and source hashes stay
-the same, but a paragraph can now start or end at a different column.
+Keep the earlier index with its citations. Rebuilding from an existing
+extraction preserves that extraction’s page text and source hashes.
+Paragraphs can start or end at different positions.
 
-The 23 December 2026 rebuild contains 33,786 paragraphs from 190
-documents and 7,643 pages. Its `index_sha256` is
+The 23 December 2026 review checked text order and amendment marks against
+the PDF positions on 1,782 pages. The reviewed extraction gives 34,257
+paragraphs from 190 documents and 7,643 pages. Its `index_sha256` is
+`bcfa1d30de21676aa9f8e3c2b1160931a7d197e59f0db3fc9a6544e4b2f64334`.
+Reproducing this hash requires the reviewed extraction, including the page edits.
+The earlier v0.4.1 index had 33,786 paragraphs and the hash
 `2f48ed4c51753a587499b11d9215f8e7031b36d79f755ddfdb5b2c5d8ecbee0b`.
 It uses the same 15 October sources and 21 November catalogue as the
 22 December index. The rebuild date does not extend the capture.
