@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -873,35 +873,28 @@ fn selected_version(
         {
             return Ok(Some(sha.to_owned()));
         }
-        return match connection
+        let exists = connection
             .prepare_cached("SELECT 1 FROM documents WHERE sha256=?1")?
             .query_row([sha], |r| r.get::<_, i64>(0))
-        {
-            Ok(_) => {
-                if let Some(c) = cache {
-                    c.known_versions.insert(sha.to_owned());
-                }
-                Ok(Some(sha.to_owned()))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                Err("version is not present in this snapshot".into())
-            }
-            Err(error) => Err(error.into()),
-        };
+            .optional()?;
+        if exists.is_none() {
+            return Err("version is not present in this snapshot".into());
+        }
+        if let Some(c) = cache {
+            c.known_versions.insert(sha.to_owned());
+        }
+        return Ok(Some(sha.to_owned()));
     };
     let wanted = standard_key(standard);
     if let Some((_, metadata)) = cache.as_ref().and_then(|c| c.documents.get(sha)) {
         return Ok(matches_standard(metadata, &wanted).then(|| sha.to_owned()));
     }
-    let raw: String = match connection
+    let Some(raw) = connection
         .prepare_cached("SELECT metadata FROM documents WHERE sha256=?1")?
-        .query_row([sha], |r| r.get(0))
-    {
-        Ok(raw) => raw,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            return Err("version is not present in this snapshot".into());
-        }
-        Err(error) => return Err(error.into()),
+        .query_row([sha], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Err("version is not present in this snapshot".into());
     };
     let metadata: Vec<Value> = serde_json::from_str(&raw)?;
     if let Some(c) = cache {
@@ -936,7 +929,10 @@ fn selected_standard(
         }
     }
     let encoded = serde_json::to_string(&shas)?;
-    if let Some(c) = cache {
+    // Bound the cache to standards present in the snapshot.
+    if !shas.is_empty()
+        && let Some(c) = cache
+    {
         c.standards.insert(wanted, encoded.clone());
     }
     Ok(encoded)
@@ -1293,7 +1289,15 @@ fn near_tie(pair: &[Wording], scores: [f64; 2]) -> bool {
         )
 }
 
-fn search_window(options: &QueryOptions, compare: bool) -> (i64, i64, usize, usize, i64) {
+struct SearchWindow {
+    sql_offset: i64,
+    skip: i64,
+    window: usize,
+    fifth: usize,
+    limit: i64,
+}
+
+fn search_window(options: &QueryOptions, compare: bool) -> SearchWindow {
     // Rank the same window for every page size. Stemmed queries check rows
     // 0..20; exact queries only need rows 4 and 5, so keep the SQL offset up to 4.
     let (sql_offset, skip, window, fifth) = match (compare, options.stem) {
@@ -1314,7 +1318,13 @@ fn search_window(options: &QueryOptions, compare: bool) -> (i64, i64, usize, usi
     if compare && options.stem {
         limit = limit.max(window as i64);
     }
-    (sql_offset, skip, window, fifth, limit)
+    SearchWindow {
+        sql_offset,
+        skip,
+        window,
+        fifth,
+        limit,
+    }
 }
 
 fn read_hit_row(
@@ -1361,7 +1371,7 @@ fn search_hits(
 ) -> Result<Vec<Value>> {
     let terms = order_terms(query, options);
     let mut statement = connection.prepare_cached(&search_sql(table, options, terms.is_some()))?;
-    let (sql_offset, skip, window, fifth, limit) = search_window(options, terms.is_some());
+    let w = search_window(options, terms.is_some());
     let content = if options.paragraphs {
         "paragraphs"
     } else {
@@ -1375,20 +1385,20 @@ fn search_hits(
     let docs = cache.map_or(&mut local_docs, |c| &mut c.documents);
     let mut rows = if options.version.is_some() {
         let (lo, hi) = bounds.unzip();
-        statement.query(params![query, selected, limit, sql_offset, lo, hi])?
+        statement.query(params![query, selected, w.limit, w.sql_offset, lo, hi])?
     } else {
-        statement.query(params![query, selected, limit, sql_offset])?
+        statement.query(params![query, selected, w.limit, w.sql_offset])?
     };
     let (mut hits, mut matches, mut scores) = (Vec::new(), Vec::new(), [0.0; 2]);
     while let Some(row) = rows.next()? {
         if let Some(words) = &terms
-            && hits.len() < window
+            && hits.len() < w.window
         {
             let i = hits.len();
-            if i == fifth || i == fifth + 1 {
-                scores[i - fifth] = -row.get::<_, f64>(9)?;
+            if i == w.fifth || i == w.fifth + 1 {
+                scores[i - w.fifth] = -row.get::<_, f64>(9)?;
             }
-            let needed = options.stem || i == fifth || (i == fifth + 1 && close_score(scores));
+            let needed = options.stem || i == w.fifth || (i == w.fifth + 1 && close_score(scores));
             matches.push(if needed {
                 wording(row.get_ref(8)?.as_str()?, words)
             } else {
@@ -1397,9 +1407,9 @@ fn search_hits(
         }
         hits.push(read_hit_row(row, docs)?);
     }
-    reorder_hits(&mut hits, &matches, scores, fifth, options.stem);
+    reorder_hits(&mut hits, &matches, scores, w.fifth, options.stem);
     hits.into_iter()
-        .skip(usize::try_from(skip)?)
+        .skip(usize::try_from(w.skip)?)
         .take(options.limit as usize + 1)
         .map(|row| {
             let (sources, metadata) = &docs[&row.sha];
@@ -2979,6 +2989,12 @@ mod tests {
             std_miss,
             search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()
         );
+        opts.standard = Some("AASB 999".into());
+        assert_eq!(
+            search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()["results"],
+            json!([])
+        );
+        assert!(!cache.standards.contains_key("AASB999"));
     }
 
     #[test]
@@ -3011,6 +3027,7 @@ mod tests {
                 "version is not present in this snapshot"
             );
         }
+        assert!(catalogue(&connection, &opts).is_err());
         opts.version = Some(empty);
         assert_eq!(
             search_with_cache(&connection, "lease", &opts, Some(&mut cache)).unwrap()["results"],

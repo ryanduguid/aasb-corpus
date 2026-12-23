@@ -141,7 +141,7 @@ fn required<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str>
         .ok_or_else(|| format!("missing argument: {key}").into())
 }
 
-/// The filters as the command line spells them, so both share one validation.
+/// Parses the common filter arguments directly, sharing `QueryOptions::validate` with the CLI.
 fn options(arguments: &Map<String, Value>) -> Result<QueryOptions> {
     const RANGE: &str = "limit must be 1..100 and offset a non-negative supported integer";
     let mut options = QueryOptions::default();
@@ -288,7 +288,7 @@ fn other_tool(connection: &rusqlite::Connection, name: &str, call: &Value) -> Re
             let a = arguments(call, &["document_sha256"], &[], &[])?;
             checklist::checklist(connection, required(&a, "document_sha256")?)
         }
-        // `reply` has already refused every name `tools()` does not list, so the last tool
+        // `reply` has already refused every name not in `TOOL_NAMES`, so the last tool
         // takes whatever remains.
         _ => gap_analysis(connection, call),
     }
