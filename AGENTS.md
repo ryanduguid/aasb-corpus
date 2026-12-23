@@ -4,7 +4,7 @@ aasb-corpus is a Rust command line tool and local MCP server that indexes AASB P
 
 ## Keep out of the repository
 
-- Never commit an AASB PDF, a catalogue, an extraction or an index, and never paste their text into a pull request. The licence covers the code only.
+- Keep AASB PDFs, catalogues, extractions and indexes out of commits, and their text out of pull requests. The licence covers the code only.
 - Tests use fabricated text. Fixtures hold only short queries and paragraph labels.
 - The live-index check (`tests/local_snapshot.rs`) stays local. Share its counts and statuses, not its text.
 
