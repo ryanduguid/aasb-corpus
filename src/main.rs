@@ -985,14 +985,22 @@ fn search_hits(
     } else {
         ("pages", "p.page", "p.provenance", "p.page")
     };
+    // Rank narrow rows first. Keep the second MATCH on the selected rowids
+    // so snippet() sees the same query without rendering discarded results.
     let mut statement = connection.prepare(&format!(
-        "SELECT p.document_sha256,{page},
+        "WITH hits AS MATERIALIZED (
+            SELECT p.id,bm25({table}) AS score,p.document_sha256 AS sha,{position} AS pos
+            FROM {table} JOIN {content} p ON p.id={table}.rowid
+            WHERE {table} MATCH ?1
+            AND (?2 IS NULL OR p.document_sha256 IN (SELECT value FROM json_each(?2)))
+            ORDER BY score,sha,pos LIMIT ?3 OFFSET ?4
+        )
+        SELECT p.document_sha256,{page},
         snippet({table},0,'[',']',' … ',40),{detail},p.needs_review,d.aliases,d.metadata
-        FROM {table} JOIN {content} p ON p.id={table}.rowid
+        FROM hits CROSS JOIN {table} CROSS JOIN {content} p
         JOIN documents d ON d.sha256=p.document_sha256
-        WHERE {table} MATCH ?1
-        AND (?2 IS NULL OR p.document_sha256 IN (SELECT value FROM json_each(?2)))
-        ORDER BY bm25({table}),p.document_sha256,{position} LIMIT ?3 OFFSET ?4"
+        WHERE {table}.rowid=hits.id AND {table} MATCH ?1 AND p.id=hits.id
+        ORDER BY hits.score,hits.sha,hits.pos"
     ))?;
     let attempt = statement.query_map(
         params![query, selected, options.limit + 1, options.offset],
@@ -2438,6 +2446,25 @@ mod tests {
             .unwrap();
         store_paragraphs(&connection);
         connection
+    }
+
+    #[test]
+    fn ranked_pages_keep_highlights_and_break_ties_across_documents() {
+        let connection = search_fixture();
+        let options = QueryOptions {
+            limit: 2,
+            offset: 2,
+            ..Default::default()
+        };
+        let results = search(&connection, "lease", &options).unwrap();
+        let hits = results["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        for (hit, document, page) in [(&hits[0], "a", 3), (&hits[1], "b", 1)] {
+            assert_eq!(hit["document_sha256"], document.repeat(64));
+            assert_eq!(hit["pdf_page"], page);
+            assert!(hit["snippet"].as_str().unwrap().contains("[lease]"));
+        }
+        assert_eq!(results["next_offset"], 4);
     }
 
     #[test]

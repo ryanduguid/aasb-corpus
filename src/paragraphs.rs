@@ -43,14 +43,22 @@ fn plain_start(line: &str) -> &str {
         .trim_start_matches([' ', '\t', '#', '*', '_'])
 }
 
-fn label_at(line: &str) -> Option<&str> {
-    let line = plain_start(line);
+fn unstrike(label: &str) -> &str {
+    label
+        .strip_prefix("<s>")
+        .and_then(|s| s.strip_suffix("</s>"))
+        .unwrap_or(label)
+}
+
+fn label_at(raw: &str) -> Option<&str> {
+    let line = plain_start(raw);
     let end = line.find(char::is_whitespace)?;
     let label = line[..end].trim_end_matches(['*', '_']);
     let label = label
-        .strip_prefix("<s>")
-        .and_then(|s| s.strip_suffix("</s>"))
+        .strip_suffix("</u>")
+        .filter(|_| before_underline(raw).starts_with("<u>"))
         .unwrap_or(label);
+    let label = unstrike(label);
     let body = plain_start(&line[end..]);
     if valid_label(label)
         && !calendar_date(label, body)
@@ -130,6 +138,22 @@ fn continues_list(line: &str, next: Option<&Page>) -> bool {
 }
 
 fn reference_footnote(line: &str) -> bool {
+    // In a layout-preserving extraction the full note can occupy one
+    // Markdown definition line. Keep the text and location with the citation.
+    if let Some((number, body)) = line
+        .trim()
+        .strip_prefix("[^")
+        .and_then(|s| s.split_once("]: "))
+        && !body.trim().is_empty()
+    {
+        // A note marker may be both inserted and struck out, in either order.
+        let bare = unstrike(number);
+        let number = bare
+            .strip_prefix("<u>")
+            .and_then(|s| s.strip_suffix("</u>"))
+            .map_or(bare, unstrike);
+        return matches!(number, "*" | "†" | "‡") || check_label(number).is_ok();
+    }
     let Some((number, body)) = line.trim().split_once(char::is_whitespace) else {
         return false;
     };
@@ -294,6 +318,8 @@ fn front_matter(page: &Page) -> bool {
         let plain = plain_start(line).trim_end_matches(['*', '_']).trim();
         plain == "CONTENTS"
             || (footer(line) && plain.contains("CONTENTS"))
+            || (plain.trim_end_matches('|').ends_with("COMPILATION DETAILS")
+                && footer(line.trim_matches('|')))
             || plain == "COPYRIGHT"
             || (plain.starts_with("AASB ") && plain.ends_with("COPYRIGHT"))
     })
@@ -314,6 +340,19 @@ fn footnote_at(recent: [Option<&str>; 2], lines: &[&str], index: usize) -> bool 
     let (Some(label), [Some(_), _]) = (label_at(lines[index]), recent) else {
         return false;
     };
+    // A numbered instruction can introduce an extract whose numbering
+    // restarts at a lower value, including at the foot of a page.
+    if let Some(intro) = lines[..index].iter().rev().find(|s| !s.trim().is_empty())
+        && intro.ends_with("as follows:")
+        && let Some((_, text)) = intro.split_once(char::is_whitespace)
+        && text
+            .strip_prefix("Paragraphs ")
+            .or_else(|| text.strip_prefix("Paragraph "))
+            .and_then(|labels| labels.strip_prefix(label))
+            .is_some_and(|rest| rest.starts_with([' ', ',', '–']))
+    {
+        return false;
+    }
     // Several quoted clauses can separate consecutive amending paragraphs.
     if plain_start(lines[index])
         .strip_prefix(label)
@@ -1246,7 +1285,7 @@ fn wrapped_reference(previous: &str, text: &str) -> bool {
     let Some((_, body)) = plain_start(text).split_once(char::is_whitespace) else {
         return false;
     };
-    if !plain_start(body).starts_with(char::is_lowercase) {
+    if !plain_start(body).starts_with(char::is_lowercase) && !body.starts_with("(see paragraph ") {
         return false;
     }
     let previous = previous
@@ -1901,7 +1940,7 @@ fn section_reset_line(prev: Option<&str>, line: &str) -> bool {
 }
 
 /// A wrapped effective date, table caption or publication date is not a
-/// numbered paragraph. Require a day, month and four-digit year together.
+/// numbered paragraph. Worked examples also use years such as 20X2.
 fn calendar_date(label: &str, body: &str) -> bool {
     if !matches!(label.parse::<u8>(), Ok(1..=31)) {
         return false;
@@ -1910,9 +1949,13 @@ fn calendar_date(label: &str, body: &str) -> bool {
     words
         .next()
         .is_some_and(|month| crate::derived::MONTHS.contains(&month))
-        && words
-            .next()
-            .is_some_and(|word| word.bytes().take_while(u8::is_ascii_digit).count() == 4)
+        && words.next().is_some_and(|word| {
+            word.bytes().take_while(u8::is_ascii_digit).count() == 4
+                || matches!(
+                    word.trim_end_matches(['.', ',', ';', ':', ')']).as_bytes(),
+                    [b'2', b'0', b'X', b'0'..=b'9']
+                )
+        })
 }
 
 fn date_start(line: &str) -> bool {
@@ -2017,7 +2060,7 @@ fn confirms_start(reading: &str, label: &str, text: &str) -> bool {
     confirms_opening(reading, label, text, false)
 }
 
-fn confirms_opening(reading: &str, label: &str, text: &str, after_reference: bool) -> bool {
+fn confirms_opening(reading: &str, label: &str, text: &str, allow_split: bool) -> bool {
     let lines: Vec<_> = reading.lines().collect();
     let mut matches = lines
         .iter()
@@ -2045,7 +2088,7 @@ fn confirms_opening(reading: &str, label: &str, text: &str, after_reference: boo
     }
     // Never consume the next line's label or join two numbers. Require the
     // entire opening, including the one split word, on this printed line.
-    if !after_reference {
+    if !allow_split {
         return false;
     }
     let pieces = first_words(&[line], 0, start, RECOVERY_WORDS + 1);
@@ -2220,6 +2263,25 @@ impl<'a> PageTail<'a, '_, '_> {
     }
 }
 
+/// Different amendments on a page can quote the same label. Use the
+/// instruction number and the new opening together to distinguish them.
+fn confirms_insertion(reading: &str, previous: &str, label: &str, text: &str) -> bool {
+    if !previous.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let prefix = format!("{previous} Paragraph {label} is added ");
+    let mut entries = reading
+        .lines()
+        .zip(reading.lines().skip(1))
+        .filter(|(intro, _)| {
+            intro.trim_start().starts_with(&prefix) && intro.trim_end().ends_with(" as follows:")
+        });
+    let Some((_, opening)) = entries.next() else {
+        return false;
+    };
+    entries.next().is_none() && confirms_start(opening, label, text)
+}
+
 /// An underlined insertion may belong to an amendment instruction. Split it
 /// out only in sequence or when the other reading confirms its opening.
 fn printed_label<'a>(
@@ -2230,8 +2292,28 @@ fn printed_label<'a>(
     let label = label_at(text)?;
     (!before_underline(text).starts_with("<u>")
         || previous.is_some_and(|prev| follows(prev, label))
-        || reading.is_some_and(|page| confirms_start(page, label, text)))
+        || reading.is_some_and(|page| {
+            confirms_opening(page, label, text, true)
+                || previous.is_some_and(|prev| confirms_insertion(page, prev, label, text))
+        }))
     .then_some(label)
+}
+
+/// A reference can end one page with a range dash and resume on the next.
+fn continues_range(lines: &[Line<'_>], page: u32, text: &str, label: &str) -> bool {
+    lines
+        .iter()
+        .rev()
+        .find(|line| !line.skip && !line.text.trim().is_empty())
+        .is_some_and(|prev| {
+            let preceding = prev.text.trim_end().trim_end_matches("</u>").trim_end();
+            prev.page.page.checked_add(1) == Some(page)
+                && preceding
+                    .strip_suffix('–')
+                    .and_then(|s| s.split_whitespace().next_back())
+                    .is_some_and(|from| same_series(from, label))
+                && wrapped_reference(preceding, text)
+        })
 }
 
 fn append_line_parts<'a>(
@@ -2253,7 +2335,10 @@ fn append_line_parts<'a>(
         // Table rows can split on recovered labels, whilst a row's own label is at start == 0.
         let row = row_anchor(full, recent[0], tail.occurrences).filter(|_| !skip && start == 0);
         let printed = printed_label(rest, recent[0], tail.reading)
-            .filter(|_| !skip && (start != 0 || !continuation(tail.texts, index)));
+            .filter(|_| !skip && (start != 0 || !continuation(tail.texts, index)))
+            .filter(|label| {
+                *anchored_here || start != 0 || !continues_range(lines, page.page, rest, label)
+            });
         if let Some(label) = printed.or(row).or(restored) {
             *recent = [Some(label), recent[0]];
             *anchored_here = true;
@@ -3379,6 +3464,158 @@ mod tests {
         assert_eq!(label_at("1 July invoices close."), Some("1"));
         assert_eq!(label_at("31 May 20262."), Some("31"));
         assert_eq!(label_at("32 May 2026."), Some("32"));
+        assert_eq!(label_at("31 January 20X2, Debit Cash"), None);
+        assert_eq!(label_at("1 February 20X0"), None);
+        assert_eq!(label_at("1 February 20X22 balances"), Some("1"));
+        assert_eq!(label_at("31 May 20XX amounts"), Some("31"));
+    }
+
+    #[test]
+    fn separately_underlined_numbers_still_need_a_confirmed_start() {
+        let text = "<u>117A</u> <u>A separate provision applies here.</u>";
+        assert_eq!(printed_label(text, Some("117"), None), Some("117A"));
+        assert_eq!(printed_label(text, None, None), None);
+        assert_eq!(label_at("<u>117AXY</u> Other words."), None);
+        assert_eq!(label_at("117A</u> Other words."), None);
+    }
+
+    #[test]
+    fn a_markdown_note_does_not_break_a_continuation() {
+        assert!(reference_footnote("[^*]: A separate note."));
+        assert!(reference_footnote("[^<u>4A</u>]: An added note."));
+        assert!(reference_footnote("[^<s>2</s>]: A deleted note."));
+        assert!(reference_footnote("[^<u><s>1</s></u>]: A changed note."));
+        assert!(reference_footnote("[^<s><u>2</u></s>]: A changed note."));
+        assert!(reference_footnote("[^†]: A separate note."));
+        assert!(reference_footnote("[^‡]: A separate note."));
+        let pages = [
+            page(
+                1,
+                "5 The first condition is\n[^AusCF3]: A note. 6 Inside the note.",
+            ),
+            page(2, "met on this page.\n6 The next condition."),
+        ];
+        let found = index(&pages, None);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].text, "5 The first condition is\nmet on this page.");
+        assert_eq!(found[0].candidate["reference_footnotes"][0]["line"], 2);
+        for line in [
+            "[^x]: Lowercase.",
+            "[^<u>2]: Unclosed.",
+            "[^1</s>]: Mismatched.",
+            "[^1]: ",
+            "[^2]:no space",
+            "[^3] is a reference.",
+        ] {
+            assert!(!reference_footnote(line));
+        }
+    }
+
+    #[test]
+    fn a_printed_range_can_wrap_over_a_page() {
+        let first = page(1, "BC10 Read paragraphs B12 and F20–\n## AASB 1 STANDARD");
+        let pages = [first, page(2, "F27 require an explanation.\nBC11 Next.")];
+        let found = index(&pages, None);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].text.ends_with("F27 require an explanation."));
+        for end in ["F20–</u>", "F20–  "] {
+            let first = page(1, &format!("BC10 Read <u>paragraphs B12 and {end}"));
+            let second = page(
+                2,
+                "## AASB 1 STANDARD\n\nF27 require an explanation.\nBC11 Next.",
+            );
+            let found = index(&[first, second], None);
+            assert_eq!(found.len(), 2);
+            assert!(found[0].text.ends_with("F27 require an explanation."));
+        }
+        for (before, after) in [
+            ("B1 See paragraphs F20–", "G27 other words."),
+            ("B1 See paragraphs F20–", "F27 This starts here."),
+            ("B1 See trade items F20–", "F27 another matter."),
+        ] {
+            assert_eq!(index(&[page(1, before), page(2, after)], None).len(), 2);
+        }
+        assert!(wrapped_reference(
+            "In paragraph",
+            "5.7.5 (see paragraph 6.5.8)."
+        ));
+    }
+
+    #[test]
+    fn an_amendment_can_introduce_a_lower_number_at_the_page_foot() {
+        for intro in [
+            "5 Paragraphs 2, 9C and 9D are added as follows:",
+            "5 Paragraphs 2 and 9C are added as follows:",
+            "5 Paragraph 2 is added as follows:",
+            "5 Paragraphs 2–9 are amended as follows:",
+        ] {
+            let lines = [intro, "", "2 This table applies."];
+            assert!(!footnote_at([Some("5"), Some("4")], &lines, 2));
+        }
+        let lines = [
+            "5 Paragraphs 20, 21 and 22 are added as follows:",
+            "2 A note.",
+        ];
+        assert!(footnote_at([Some("5"), Some("4")], &lines, 1));
+        assert!(!heading("# *(a) IFRS 9 applies to contracts that*"));
+        assert!(!heading("# *(a) the first condition*"));
+        assert!(!heading("# *(a) Cash is transferred.*"));
+        assert!(!heading("# *(a) the first condition"));
+        assert!(!heading("## (a) the first condition"));
+    }
+
+    #[test]
+    fn running_compilation_details_identify_history_pages_only() {
+        assert!(front_matter(&page(
+            23,
+            "|AASB 134-compiled||COMPILATION DETAILS|"
+        )));
+        assert!(front_matter(&page(
+            68,
+            "Aus4.1 Amended.\n## AASB 15-compiled 68 COMPILATION DETAILS"
+        )));
+        assert!(!front_matter(&page(
+            2,
+            "## COMPILATION DETAILS\n4 A substantive clause."
+        )));
+    }
+
+    #[test]
+    fn repeated_insertions_need_the_exact_numbered_instruction_and_opening() {
+        let text = "<u>AusCF1 These entities must disclose their annual revenue.</u>";
+        let intro = "46 Paragraph AusCF1 is added before paragraph 1 as follows:";
+        let reading = format!(
+            "AusCF1 Earlier entities:\n{intro}\nAusCF1 These entities must disclose their annual revenue."
+        );
+        assert_eq!(
+            printed_label(text, Some("46"), Some(&reading)),
+            Some("AusCF1")
+        );
+        for earlier in ["45", "BC46"] {
+            assert_eq!(printed_label(text, Some(earlier), Some(&reading)), None);
+        }
+        for other in [
+            reading.replace("annual", "monthly"),
+            reading.replace("AusCF1 is", "AusCF10 is"),
+            format!("{reading}\n{intro}\nAusCF1 Other."),
+        ] {
+            assert_eq!(printed_label(text, Some("46"), Some(&other)), None);
+        }
+    }
+
+    #[test]
+    fn underlined_amendments_allow_one_split_word_in_a_unique_reading() {
+        let text = "<u>20A Items may be produced during installation.</u>";
+        let printed =
+            "20A Items may be produced dur ing installation.\nSee paragraph\n20A for the detail.";
+        assert_eq!(printed_label(text, Some("17"), Some(printed)), Some("20A"));
+        for other in [
+            printed.replace("dur ing", "du ring X"),
+            printed.replace("See paragraph", "Another heading"),
+            printed.replace("dur ing", "dur\ning"),
+        ] {
+            assert_eq!(printed_label(text, Some("17"), Some(&other)), None);
+        }
     }
 
     #[test]
