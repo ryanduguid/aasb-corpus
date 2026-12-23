@@ -1,3 +1,9 @@
+# v0.4.3
+
+Search an existing snapshot without rebuilding it. A version filter now looks up the selected document by its hash.
+
+Stemmed paragraph searches in one version can now bring forward a paragraph containing every word as typed. The first 3 results keep their positions. Matching paragraphs, citations and review flags stay the same across page sizes. Exact searches, phrases, operators, page searches and searches across versions keep their previous ranking.
+
 # v0.4.2
 
 Rebuild the index in a new snapshot directory, run `verify` and regenerate both AASB S2 checklists. Keep the earlier index for existing citations.
