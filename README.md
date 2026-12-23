@@ -36,15 +36,15 @@ Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attach
 
 ### Download a release binary
 
-With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download and verify the archive for your platform. These commands install v0.4.2 on Linux x86_64.
+With the [GitHub CLI](https://cli.github.com/) in a shell with GNU `sha256sum` (Linux, WSL or Git Bash), download and verify the archive for your platform. These commands install v0.4.3 on Linux x86_64.
 
 ```sh
-gh release download v0.4.2 --repo ryanduguid/aasb-corpus \
-  --pattern 'aasb-corpus-0.4.2-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
+gh release download v0.4.3 --repo ryanduguid/aasb-corpus \
+  --pattern 'aasb-corpus-0.4.3-x86_64-unknown-linux-musl.tar.gz' --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify aasb-corpus-0.4.2-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify aasb-corpus-0.4.3-x86_64-unknown-linux-musl.tar.gz \
   --repo ryanduguid/aasb-corpus --signer-repo ryanduguid/release-policy
-tar -xzf aasb-corpus-0.4.2-x86_64-unknown-linux-musl.tar.gz aasb-corpus
+tar -xzf aasb-corpus-0.4.3-x86_64-unknown-linux-musl.tar.gz aasb-corpus
 ```
 
 The provenance is signed by a release workflow in `ryanduguid/release-policy`, so `--repo` alone fails; `--signer-repo` names it. Windows archives are `.zip` files holding `aasb-corpus.exe`. Move the executable to a directory on your `PATH`.
@@ -169,6 +169,8 @@ Search locally:
 A stemmed search finds candidates; its results carry `stemmed` and `stem_boundary`, and any quotation still goes through `verify-quote`. `--stem` needs an index built with the stem table. An older index keeps working for exact search and stops `--stem` with an error. To add the table, move `index.sqlite3` out of the snapshot, run `build`, run `verify` and keep the new `index_sha256`: citations made against the old index keep the old digest, so keep that file too.
 
 `--paragraphs` ranks stored paragraphs instead of pages, with or without `--stem`. Each result names its `paragraph` label, its reading-order `ordinal` in the PDF and the physical page of its anchor; look the label up with `paragraph` before relying on it. Every query word must fall within one paragraph, so a page search can find a requirement whose words span 2 paragraphs where a paragraph search does not. `--paragraphs` needs an index with the paragraph table (schema 3); rebuild an older index as above to add it.
+
+With `--stem --paragraphs --version`, a query of 3 to 8 distinct words made up of ASCII letters also considers wording. The first 3 results keep their BM25 rank. Within the first 20, search prefers the highest ranked paragraph that introduces the words in query order, then one that contains them in any order. It can swap that paragraph with the first earlier result after the top 3 that needed stemming. Matching ignores case. Phrases, operators and prefix queries keep their BM25 order. Pagination follows the same order for every page size.
 
 `--as-at YYYY-MM-DD` (and MCP `as_at` on `search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote` and `read_aasb_page`) evaluates the document's catalogue period metadata against that fixed date and attaches `superseded` (`true` when `status` is `superseded`, `false` for `current` or `not_yet_effective` and `null` when the source states no readable period or rows disagree) alongside `validity` (carrying static `superseded_by` links at `applies_before` on schema 4 indexes regardless of `as_at`) and `as_at_boundary`. It restates catalogue period text and preserves uncertainty where the source is silent; it does not decide reporting-period applicability.
 
