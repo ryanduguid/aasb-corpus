@@ -45,6 +45,10 @@ updates:
       github-actions:
         patterns:
           - "*"
+    ignore:
+      # These release-policy workflows sign and publish releases, or rehearse
+      # that. Move their pins by hand, in a reviewed pull request.
+      - dependency-name: "ryanduguid/release-policy/.github/workflows/*release*"
   - package-ecosystem: rust-toolchain
     directory: /
     schedule:
