@@ -21,6 +21,7 @@ struct Head {
     status: u16,
     last_modified: Option<String>,
     etag: Option<String>,
+    content_type: Option<String>,
     url: String,
 }
 
@@ -121,6 +122,15 @@ fn removed(source: &Source, head: &Head) -> String {
     }
 }
 
+/// The `text/*` media type when a `Content-Type` header names text rather than a PDF.
+fn text_media_type(content_type: Option<&str>) -> Option<&str> {
+    let media = content_type?.split(';').next()?.trim();
+    media
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
+        .then_some(media)
+}
+
 /// The status and reason for one source. An answer reached after a redirect to a path that
 /// no longer ends in the source URL's file name (case-sensitive) is `unchecked`: the final
 /// URL's headers describe some other page. A recorded strong ETag decides when the publisher
@@ -140,6 +150,15 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String
     if file_name(&head.url) != file_name(&source.source_url) {
         let reason = format!("redirected to {}, which is not this file", head.url);
         return ("unchecked", reason);
+    }
+    if let Some(media) = text_media_type(head.content_type.as_deref()) {
+        return (
+            "unchecked",
+            format!(
+                "expected a PDF, got Content-Type {}",
+                media.to_ascii_lowercase()
+            ),
+        );
     }
     if let (Some(recorded), Some(current)) = (&source.etag, &head.etag)
         && !recorded.starts_with("W/")
@@ -193,6 +212,7 @@ fn head(
         status: response.status().as_u16(),
         last_modified: header("last-modified"),
         etag: header("etag"),
+        content_type: header("content-type"),
         url: response.get_uri().to_string(),
     })
 }
@@ -550,6 +570,7 @@ mod tests {
             status,
             last_modified: Some(date.into()),
             etag: None,
+            content_type: None,
             url: "u".into(),
         }
     }
@@ -673,6 +694,90 @@ mod tests {
             judge(&source, "2026-10-15", &silent),
             ("unchecked", "no Last-Modified or recorded ETag".into())
         );
+    }
+
+    #[test]
+    fn outage_status_codes_and_redirects_are_unchecked() {
+        let url = "https://www.aasb.gov.au/admin/file/AASB16.pdf";
+        let source = Source {
+            source_url: url.into(),
+            ..bare_source()
+        };
+        for status in [403, 429, 500, 502, 503, 504, 526] {
+            let head = dated("Fri, 25 Dec 2026 01:00:00 GMT", status);
+            assert_eq!(
+                judge(&source, "2026-10-15", &head),
+                ("unchecked", format!("HTTP {status}"))
+            );
+        }
+        let redirect = Head {
+            url: "https://www.era.gov.au/".into(),
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..dated("Thu, 24 Dec 2026 03:16:40 GMT", 200)
+        };
+        assert_eq!(
+            judge(&source, "2026-10-15", &redirect),
+            (
+                "unchecked",
+                "redirected to https://www.era.gov.au/, which is not this file".into()
+            )
+        );
+    }
+
+    #[test]
+    fn html_interstitials_are_unchecked_even_with_matching_etag() {
+        let url = "https://www.aasb.gov.au/admin/file/AASB16.pdf";
+        let source = Source {
+            source_url: url.into(),
+            etag: Some("\"same\"".into()),
+            ..bare_source()
+        };
+        let want = (
+            "unchecked",
+            "expected a PDF, got Content-Type text/html".into(),
+        );
+        let new_html = Head {
+            url: url.into(),
+            content_type: Some("TEXT/HTML; charset=utf-8".into()),
+            ..dated("Fri, 25 Dec 2026 01:00:00 GMT", 200)
+        };
+        assert_eq!(judge(&source, "2026-10-15", &new_html), want);
+        let old_html = Head {
+            url: url.into(),
+            etag: Some("\"same\"".into()),
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+        };
+        assert_eq!(judge(&source, "2026-10-15", &old_html), want);
+        let pdf = Head {
+            url: url.into(),
+            content_type: Some("application/pdf".into()),
+            ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+        };
+        assert_eq!(judge(&source, "2026-10-15", &pdf).0, "current");
+    }
+
+    #[test]
+    fn http_head_extracts_content_type_for_outage_pages() {
+        let (base, _) = serve(|_, path| {
+            match path {
+            "/outage.pdf" => {
+                "200 OK\r\nContent-Type: text/html; charset=utf-8\r\nLast-Modified: Fri, 25 Dec 2026 01:00:00 GMT".into()
+            }
+            _ => "200 OK\r\nContent-Type: application/pdf\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into(),
+        }
+        });
+        let outage_url = format!("{base}/outage.pdf");
+        let ok_url = format!("{base}/ok.pdf");
+        let root = snapshot(&[(&outage_url, None), (&ok_url, None)], Some("2026-10-15"));
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
+        assert_eq!(result["sources"][0]["status"], "unchecked");
+        assert_eq!(
+            result["sources"][0]["reason"],
+            "expected a PDF, got Content-Type text/html"
+        );
+        assert_eq!(result["sources"][1]["status"], "current");
+        assert_eq!(exit_code(&result), 3);
     }
 
     #[test]
