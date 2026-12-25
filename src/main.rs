@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -68,6 +68,17 @@ fn file_hash(path: &Path) -> Result<String> {
         hasher.update(chunk);
         reader.consume(len);
     }
+}
+/// Upper bound for `source/manifest.json` so an oversized manifest cannot exhaust memory.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("Download manifest exceeds {limit} bytes").into());
+    }
+    Ok(bytes)
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
@@ -1559,7 +1570,7 @@ fn check_second_reader(root: &Path, manifest: &SecondReader) -> Result<()> {
     {
         return Err("unsupported second-reader manifest".into());
     }
-    let source_bytes = fs::read(root.join("source/manifest.json"))?;
+    let source_bytes = read_bounded(&root.join("source/manifest.json"), MAX_MANIFEST_BYTES)?;
     if hash(&source_bytes) != manifest.source_manifest_sha256 {
         return Err("second reading was made from a different source manifest".into());
     }
@@ -3748,5 +3759,18 @@ mod tests {
         build(&root).unwrap();
         let connection = open(&root).unwrap();
         assert_eq!(verify(&root, &connection).unwrap()["verified"], true);
+    }
+
+    #[test]
+    fn read_bounded_enforces_byte_limit() {
+        let root = fixture();
+        let path = root.join("bounded.json");
+        fs::write(&path, b"12345678").unwrap();
+        assert_eq!(read_bounded(&path, 8).unwrap(), b"12345678");
+        fs::write(&path, b"123456789").unwrap();
+        assert_eq!(
+            read_bounded(&path, 8).unwrap_err().to_string(),
+            "Download manifest exceeds 8 bytes"
+        );
     }
 }
