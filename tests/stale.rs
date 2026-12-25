@@ -47,6 +47,7 @@ fn a_removed_source_exits_2_and_an_unreachable_one_exits_3() {
     let (code, result) = stale(&snapshot("gone", &url));
     assert_eq!(code, Some(2), "{result}");
     assert_eq!(result["sources"][0]["status"], "may_be_stale");
+    assert_eq!(result["causes"], json!({"removed":1}));
 
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let refused = format!("http://{}/a.pdf", closed.local_addr().unwrap());
@@ -54,4 +55,5 @@ fn a_removed_source_exits_2_and_an_unreachable_one_exits_3() {
     let (code, result) = stale(&snapshot("offline", &refused));
     assert_eq!(code, Some(3), "{result}");
     assert_eq!(result["offline"], true);
+    assert_eq!(result["causes"], json!({"request_failed":1}));
 }

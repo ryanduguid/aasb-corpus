@@ -15,11 +15,11 @@ Audience: Australian accountants, auditors and tool builders who need citable pa
 - Commands: `build`, `stats`, `verify`, `checklist`, `gap-check`, `mcp`, `stale` and the 5 reading commands `catalogue`, `search`, `paragraph`, `page` and `verify-quote` (all 5 support `--as-at YYYY-MM-DD` dated supersession flags).
 - Serves 8 read-only MCP tools over stdio (`search_aasb_pages`, `list_aasb_documents`, `read_aasb_paragraph`, `verify_aasb_quote`, `read_aasb_page`, `get_aasb_stats`, `list_aasb_s2_requirements`, `check_aasb_gap_analysis`; the 5 document-reading tools accept optional `as_at` `YYYY-MM-DD`); `build` and `verify` stay command line only.
 - Checks quotations at word boundaries. `verify-quote` prints JSON and exits 1 for grade `none`. Check `verified` for a named page before quoting.
-- Reports whether a snapshot's sources may be behind the publisher (`stale`).
+- Reports whether a snapshot's sources may be behind the publisher (`stale`), with a `cause` for each source. A server error, a redirect elsewhere or a web page in the PDF's place reads as `unchecked`, not `current`.
 
 ## What it does not do
 
-- It holds and publishes no AASB document, extraction or index. You supply the PDFs and build the snapshot locally.
+- It holds and publishes no AASB document, extraction or index. You supply the PDFs and build the snapshot locally. If `aasb.gov.au` PDF links are down, the [README](https://github.com/ryanduguid/aasb-corpus/blob/main/README.md#get-the-source-pdfs) covers copies of registered standards on the Federal Register of Legislation.
 - The Apache-2.0 licence covers the code only; it does not license the source standards. Source documents keep their own copyright notices and rights.
 - It does not determine which standard or version applies, and it does not compile amendments into another version.
 - No command uploads documents or calls a model provider. Only `stale` makes network requests.
