@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn outage_status_codes_and_html_interstitials_are_unchecked() {
+    fn outage_status_codes_and_redirects_are_unchecked() {
         let url = "https://www.aasb.gov.au/admin/file/AASB16.pdf";
         let source = Source {
             source_url: url.into(),
@@ -710,43 +710,51 @@ mod tests {
                 ("unchecked", format!("HTTP {status}"))
             );
         }
-        let html = Head {
-            url: url.into(),
-            content_type: Some("TEXT/HTML; charset=utf-8".into()),
-            ..dated("Fri, 25 Dec 2026 01:00:00 GMT", 200)
+        let redirect = Head {
+            url: "https://www.era.gov.au/".into(),
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..dated("Thu, 24 Dec 2026 03:16:40 GMT", 200)
         };
-        let want_html = (
-            "unchecked",
-            "expected a PDF, got Content-Type text/html".into(),
+        assert_eq!(
+            judge(&source, "2026-10-15", &redirect),
+            (
+                "unchecked",
+                "redirected to https://www.era.gov.au/, which is not this file".into()
+            )
         );
-        assert_eq!(judge(&source, "2026-10-15", &html), want_html);
-        let tagged = Source {
+    }
+
+    #[test]
+    fn html_interstitials_are_unchecked_even_with_matching_etag() {
+        let url = "https://www.aasb.gov.au/admin/file/AASB16.pdf";
+        let source = Source {
             source_url: url.into(),
             etag: Some("\"same\"".into()),
             ..bare_source()
         };
-        let old_html = Head {
-            etag: Some("\"same\"".into()),
-            ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+        let want = (
+            "unchecked",
+            "expected a PDF, got Content-Type text/html".into(),
+        );
+        let new_html = Head {
+            url: url.into(),
+            content_type: Some("TEXT/HTML; charset=utf-8".into()),
+            ..dated("Fri, 25 Dec 2026 01:00:00 GMT", 200)
         };
+        assert_eq!(judge(&source, "2026-10-15", &new_html), want);
         let old_html = Head {
             url: url.into(),
+            etag: Some("\"same\"".into()),
             content_type: Some("text/html; charset=utf-8".into()),
-            ..old_html
+            ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
         };
-        assert_eq!(judge(&tagged, "2026-10-15", &old_html), want_html);
+        assert_eq!(judge(&source, "2026-10-15", &old_html), want);
         let pdf = Head {
             url: url.into(),
             content_type: Some("application/pdf".into()),
             ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
         };
         assert_eq!(judge(&source, "2026-10-15", &pdf).0, "current");
-        let redirect = Head {
-            url: "https://www.era.gov.au/".into(),
-            content_type: Some("text/html; charset=utf-8".into()),
-            ..dated("Thu, 24 Dec 2026 03:16:40 GMT", 200)
-        };
-        assert_eq!(judge(&source, "2026-10-15", &redirect).0, "unchecked");
     }
 
     #[test]
