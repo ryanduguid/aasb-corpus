@@ -72,6 +72,37 @@ fn day_before(date: &str) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The day of month (1 to 7) of the first Sunday in April (`4`) or October (`10`).
+fn first_sunday(year: u32, month: u32) -> u32 {
+    // Tomohiko Sakamoto's weekday offset for the 1st of April (5) and October (6).
+    let offset = if month == 4 { 5 } else { 6 };
+    let weekday = (year + year / 4 - year / 100 + year / 400 + offset + 1) % 7;
+    1 + (7 - weekday) % 7
+}
+
+/// The UTC `(start, end)` bounds of `date` (`YYYY-MM-DD`) in `Australia/Sydney`
+/// (rule in force from 2008). Under NSW daylight saving time, clocks fall back to
+/// AEST (UTC+10) on the first Sunday in April at 03:00 AEDT and spring forward to
+/// AEDT (UTC+11) on the first Sunday in October at 02:00 AEST, so midnight is
+/// 13:00 UTC in AEDT and 14:00 UTC in AEST on the prior day.
+fn sydney_day_utc(date: &str) -> (String, String) {
+    let year = digits(&date[..4], 4).unwrap_or(0);
+    let month = digits(&date[5..7], 2).unwrap_or(1);
+    let day = digits(&date[8..], 2).unwrap_or(1);
+    let (april_sunday, october_sunday) = (first_sunday(year, 4), first_sunday(year, 10));
+    let hour = |end: bool| {
+        let shift = u32::from(!end);
+        let aest = (5..=9).contains(&month)
+            || (month == 4 && day >= april_sunday + shift)
+            || (month == 10 && day < october_sunday + shift);
+        if aest { 14 } else { 13 }
+    };
+    (
+        format!("{}T{}:00:00Z", day_before(date), hour(false)),
+        format!("{date}T{}:00:00Z", hour(true)),
+    )
+}
+
 /// The last path segment of `url`, without any query or fragment.
 fn file_name(url: &str) -> &str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -94,8 +125,8 @@ fn removed(source: &Source, head: &Head) -> String {
 /// no longer ends in the source URL's file name (case-sensitive) is `unchecked`: the final
 /// URL's headers describe some other page. A recorded strong ETag decides when the publisher
 /// sends a strong one; otherwise a `Last-Modified` after the retrieval date ends in
-/// Australian Eastern Daylight Time (from 13:00 UTC that day) marks the source as possibly
-/// stale. One on the retrieval date itself is `unchecked`: the manifest records no time, so
+/// `Australia/Sydney` (from 13:00 UTC that day in AEDT or 14:00 UTC in AEST) marks the
+/// source as possibly stale. One on the retrieval date itself is `unchecked`: the manifest records no time, so
 /// whether the change came before or after the download is not known. A weak ETag (`W/`)
 /// can match changed bytes, so it never decides. A 404 or 410 means the source URL no
 /// longer leads to the file, even when it is reached after a redirect, so it may be stale.
@@ -126,12 +157,13 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String
     let Some(text) = &head.last_modified else {
         return ("unchecked", "no Last-Modified or recorded ETag".into());
     };
+    let (start, end) = sydney_day_utc(retrieved);
     match http_date(text) {
-        Some(modified) if modified >= format!("{retrieved}T13:00:00Z") => (
+        Some(modified) if modified >= end => (
             "may_be_stale",
             format!("modified {text}, after the {retrieved} retrieval"),
         ),
-        Some(modified) if modified >= format!("{}T13:00:00Z", day_before(retrieved)) => (
+        Some(modified) if modified >= start => (
             "unchecked",
             format!(
                 "modified {text}, on the {retrieved} retrieval date: before or after the download is not known"
@@ -526,8 +558,9 @@ mod tests {
     fn a_change_on_the_retrieval_date_is_unchecked() {
         let (source, head) = (bare_source(), dated);
         let at = |retrieved, date| judge(&source, retrieved, &head(date, 200));
-        // The retrieval date in AEDT runs from 13:00 UTC the day before to 13:00 UTC that
-        // day; the manifest records no time, so a change within it may follow the download.
+        // In Australia/Sydney the retrieval date runs between local midnights (13:00 UTC in
+        // AEDT and 14:00 UTC in AEST on the prior day); the manifest records no time, so a
+        // change within it may follow the download.
         for (retrieved, date, status) in [
             ("2026-10-15", "Wed, 14 Oct 2026 12:59:59 GMT", "current"),
             ("2026-10-15", "Wed, 14 Oct 2026 13:00:00 GMT", "unchecked"),
@@ -551,6 +584,62 @@ mod tests {
                 "before or after the download is not known"
             )
         );
+    }
+
+    #[test]
+    fn sydney_dst_transitions_set_the_utc_day_bounds() {
+        let source = bare_source();
+        let at = |retrieved, date| judge(&source, retrieved, &dated(date, 200)).0;
+        for (retrieved, date, status) in [
+            // Summer (AEDT, UTC+11): 2026-01-14T13:00Z .. 2026-01-15T13:00Z.
+            ("2026-01-15", "Wed, 14 Jan 2026 12:59:59 GMT", "current"),
+            ("2026-01-15", "Wed, 14 Jan 2026 13:00:00 GMT", "unchecked"),
+            ("2026-01-15", "Thu, 15 Jan 2026 12:59:59 GMT", "unchecked"),
+            (
+                "2026-01-15",
+                "Thu, 15 Jan 2026 13:00:00 GMT",
+                "may_be_stale",
+            ),
+            // Winter (AEST, UTC+10): 2026-06-30T14:00Z .. 2026-07-01T14:00Z.
+            ("2026-07-01", "Tue, 30 Jun 2026 13:59:59 GMT", "current"),
+            ("2026-07-01", "Tue, 30 Jun 2026 14:00:00 GMT", "unchecked"),
+            ("2026-07-01", "Wed, 01 Jul 2026 13:00:00 GMT", "unchecked"),
+            ("2026-07-01", "Wed, 01 Jul 2026 13:59:59 GMT", "unchecked"),
+            (
+                "2026-07-01",
+                "Wed, 01 Jul 2026 14:00:00 GMT",
+                "may_be_stale",
+            ),
+            // First Sunday in April (25-hour day): starts AEDT, ends AEST.
+            ("2026-04-05", "Sat, 04 Apr 2026 12:59:59 GMT", "current"),
+            ("2026-04-05", "Sat, 04 Apr 2026 13:00:00 GMT", "unchecked"),
+            ("2026-04-05", "Sun, 05 Apr 2026 13:00:00 GMT", "unchecked"),
+            ("2026-04-05", "Sun, 05 Apr 2026 13:59:59 GMT", "unchecked"),
+            (
+                "2026-04-05",
+                "Sun, 05 Apr 2026 14:00:00 GMT",
+                "may_be_stale",
+            ),
+            // First Sunday in October (23-hour day): starts AEST, ends AEDT.
+            ("2026-10-04", "Sat, 03 Oct 2026 13:00:00 GMT", "current"),
+            ("2026-10-04", "Sat, 03 Oct 2026 13:59:59 GMT", "current"),
+            ("2026-10-04", "Sat, 03 Oct 2026 14:00:00 GMT", "unchecked"),
+            ("2026-10-04", "Sun, 04 Oct 2026 12:59:59 GMT", "unchecked"),
+            (
+                "2026-10-04",
+                "Sun, 04 Oct 2026 13:00:00 GMT",
+                "may_be_stale",
+            ),
+            // First Sunday on the 1st of the month (weekday == 0) keeps day 1.
+            ("2029-04-01", "Sun, 01 Apr 2029 13:59:59 GMT", "unchecked"),
+            // Month boundaries (May and September are AEST; April 6 stays AEST; Nov 1 is AEDT).
+            ("2026-04-06", "Mon, 06 Apr 2026 13:59:59 GMT", "unchecked"),
+            ("2026-05-01", "Thu, 30 Apr 2026 13:59:59 GMT", "current"),
+            ("2026-09-30", "Wed, 30 Sep 2026 13:59:59 GMT", "unchecked"),
+            ("2026-11-01", "Sat, 31 Oct 2026 13:00:00 GMT", "unchecked"),
+        ] {
+            assert_eq!(at(retrieved, date), status, "{date} for {retrieved}");
+        }
     }
 
     #[test]
