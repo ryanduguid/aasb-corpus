@@ -74,6 +74,37 @@ fn day_before(date: &str) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The day of month (1 to 7) of the first Sunday in April (`4`) or October (`10`).
+fn first_sunday(year: u32, month: u32) -> u32 {
+    // Tomohiko Sakamoto's weekday offset for the 1st of April (5) and October (6).
+    let offset = if month == 4 { 5 } else { 6 };
+    let weekday = (year + year / 4 - year / 100 + year / 400 + offset + 1) % 7;
+    1 + (7 - weekday) % 7
+}
+
+/// The UTC `(start, end)` bounds of `date` (`YYYY-MM-DD`) in `Australia/Sydney`
+/// (rule in force from 2008). Under NSW daylight saving time, clocks fall back to
+/// AEST (UTC+10) on the first Sunday in April at 03:00 AEDT and spring forward to
+/// AEDT (UTC+11) on the first Sunday in October at 02:00 AEST, so midnight is
+/// 13:00 UTC in AEDT and 14:00 UTC in AEST on the prior day.
+fn sydney_day_utc(date: &str) -> (String, String) {
+    let year = digits(&date[..4], 4).unwrap_or(0);
+    let month = digits(&date[5..7], 2).unwrap_or(1);
+    let day = digits(&date[8..], 2).unwrap_or(1);
+    let (april_sunday, october_sunday) = (first_sunday(year, 4), first_sunday(year, 10));
+    let hour = |end: bool| {
+        let shift = u32::from(!end);
+        let aest = (5..=9).contains(&month)
+            || (month == 4 && day >= april_sunday + shift)
+            || (month == 10 && day < october_sunday + shift);
+        if aest { 14 } else { 13 }
+    };
+    (
+        format!("{}T{}:00:00Z", day_before(date), hour(false)),
+        format!("{date}T{}:00:00Z", hour(true)),
+    )
+}
+
 /// The last path segment of `url`, without any query or fragment.
 fn file_name(url: &str) -> &str {
     let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -90,6 +121,15 @@ fn removed(source: &Source, head: &Head) -> String {
         let url = &head.url;
         format!("redirected to {url}, which the publisher no longer serves (HTTP {status})")
     }
+}
+
+/// The `text/*` media type when a `Content-Type` header names text rather than a PDF.
+fn text_media_type(content_type: Option<&str>) -> Option<&str> {
+    let media = content_type?.split(';').next()?.trim();
+    media
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
+        .then_some(media)
 }
 
 /// A source's `status`, `cause` and `reason`.
@@ -111,11 +151,11 @@ fn undelivered(source: &Source, head: &Head) -> Option<Verdict> {
             format!("redirected to {}, which is not this file", head.url),
         ),
         _ => {
-            let kind = head.content_type.as_deref()?;
-            if !kind.to_ascii_lowercase().starts_with("text/") {
-                return None;
-            }
-            ("web_page", format!("the URL serves {kind}, not a PDF"))
+            let media = text_media_type(head.content_type.as_deref())?.to_ascii_lowercase();
+            (
+                "web_page",
+                format!("expected a PDF, got Content-Type {media}"),
+            )
         }
     };
     Some(("unchecked", cause, reason))
@@ -123,10 +163,11 @@ fn undelivered(source: &Source, head: &Head) -> Option<Verdict> {
 
 /// The verdict on one source. An answer that does not deliver the file is `undelivered`'s. A
 /// recorded strong ETag decides when the publisher sends a strong one; otherwise a
-/// `Last-Modified` after the retrieval date ends in Australian Eastern Daylight Time (from
-/// 13:00 UTC that day) marks the source as possibly stale. One on the retrieval date itself
-/// is `unchecked`: the manifest records no time, so whether the change came before or after
-/// the download is not known. A weak ETag (`W/`) can match changed bytes, so it never decides.
+/// `Last-Modified` after the retrieval date ends in `Australia/Sydney` (from 13:00 UTC that
+/// day in AEDT or 14:00 UTC in AEST) marks the source as possibly stale. One on the retrieval
+/// date itself is `unchecked`: the manifest records no time, so whether the change came before
+/// or after the download is not known. A weak ETag (`W/`) can match changed bytes, so it never
+/// decides.
 fn judge(source: &Source, retrieved: &str, head: &Head) -> Verdict {
     if let Some(verdict) = undelivered(source, head) {
         return verdict;
@@ -146,13 +187,14 @@ fn judge(source: &Source, retrieved: &str, head: &Head) -> Verdict {
         let reason = "no Last-Modified or recorded ETag".into();
         return ("unchecked", "undecided", reason);
     };
+    let (start, end) = sydney_day_utc(retrieved);
     match http_date(text) {
-        Some(modified) if modified >= format!("{retrieved}T13:00:00Z") => (
+        Some(modified) if modified >= end => (
             "may_be_stale",
             "changed",
             format!("modified {text}, after the {retrieved} retrieval"),
         ),
-        Some(modified) if modified >= format!("{}T13:00:00Z", day_before(retrieved)) => (
+        Some(modified) if modified >= start => (
             "unchecked",
             "undecided",
             format!(
@@ -569,7 +611,7 @@ mod tests {
                     "unchecked",
                     "web_page",
                     200,
-                    "the URL serves text/html, not a PDF"
+                    "expected a PDF, got Content-Type text/html"
                 ],
             ])
         );
@@ -671,8 +713,9 @@ mod tests {
     fn a_change_on_the_retrieval_date_is_unchecked() {
         let (source, head) = (bare_source(), dated);
         let at = |retrieved, date| judge(&source, retrieved, &head(date, 200));
-        // The retrieval date in AEDT runs from 13:00 UTC the day before to 13:00 UTC that
-        // day; the manifest records no time, so a change within it may follow the download.
+        // In Australia/Sydney the retrieval date runs between local midnights (13:00 UTC in
+        // AEDT and 14:00 UTC in AEST on the prior day); the manifest records no time, so a
+        // change within it may follow the download.
         for (retrieved, date, status) in [
             ("2026-10-15", "Wed, 14 Oct 2026 12:59:59 GMT", "current"),
             ("2026-10-15", "Wed, 14 Oct 2026 13:00:00 GMT", "unchecked"),
@@ -696,6 +739,62 @@ mod tests {
                 "before or after the download is not known"
             )
         );
+    }
+
+    #[test]
+    fn sydney_dst_transitions_set_the_utc_day_bounds() {
+        let source = bare_source();
+        let at = |retrieved, date| judge(&source, retrieved, &dated(date, 200)).0;
+        for (retrieved, date, status) in [
+            // Summer (AEDT, UTC+11): 2026-01-14T13:00Z .. 2026-01-15T13:00Z.
+            ("2026-01-15", "Wed, 14 Jan 2026 12:59:59 GMT", "current"),
+            ("2026-01-15", "Wed, 14 Jan 2026 13:00:00 GMT", "unchecked"),
+            ("2026-01-15", "Thu, 15 Jan 2026 12:59:59 GMT", "unchecked"),
+            (
+                "2026-01-15",
+                "Thu, 15 Jan 2026 13:00:00 GMT",
+                "may_be_stale",
+            ),
+            // Winter (AEST, UTC+10): 2026-06-30T14:00Z .. 2026-07-01T14:00Z.
+            ("2026-07-01", "Tue, 30 Jun 2026 13:59:59 GMT", "current"),
+            ("2026-07-01", "Tue, 30 Jun 2026 14:00:00 GMT", "unchecked"),
+            ("2026-07-01", "Wed, 01 Jul 2026 13:00:00 GMT", "unchecked"),
+            ("2026-07-01", "Wed, 01 Jul 2026 13:59:59 GMT", "unchecked"),
+            (
+                "2026-07-01",
+                "Wed, 01 Jul 2026 14:00:00 GMT",
+                "may_be_stale",
+            ),
+            // First Sunday in April (25-hour day): starts AEDT, ends AEST.
+            ("2026-04-05", "Sat, 04 Apr 2026 12:59:59 GMT", "current"),
+            ("2026-04-05", "Sat, 04 Apr 2026 13:00:00 GMT", "unchecked"),
+            ("2026-04-05", "Sun, 05 Apr 2026 13:00:00 GMT", "unchecked"),
+            ("2026-04-05", "Sun, 05 Apr 2026 13:59:59 GMT", "unchecked"),
+            (
+                "2026-04-05",
+                "Sun, 05 Apr 2026 14:00:00 GMT",
+                "may_be_stale",
+            ),
+            // First Sunday in October (23-hour day): starts AEST, ends AEDT.
+            ("2026-10-04", "Sat, 03 Oct 2026 13:00:00 GMT", "current"),
+            ("2026-10-04", "Sat, 03 Oct 2026 13:59:59 GMT", "current"),
+            ("2026-10-04", "Sat, 03 Oct 2026 14:00:00 GMT", "unchecked"),
+            ("2026-10-04", "Sun, 04 Oct 2026 12:59:59 GMT", "unchecked"),
+            (
+                "2026-10-04",
+                "Sun, 04 Oct 2026 13:00:00 GMT",
+                "may_be_stale",
+            ),
+            // First Sunday on the 1st of the month (weekday == 0) keeps day 1.
+            ("2029-04-01", "Sun, 01 Apr 2029 13:59:59 GMT", "unchecked"),
+            // Month boundaries (May and September are AEST; April 6 stays AEST; Nov 1 is AEDT).
+            ("2026-04-06", "Mon, 06 Apr 2026 13:59:59 GMT", "unchecked"),
+            ("2026-05-01", "Thu, 30 Apr 2026 13:59:59 GMT", "current"),
+            ("2026-09-30", "Wed, 30 Sep 2026 13:59:59 GMT", "unchecked"),
+            ("2026-11-01", "Sat, 31 Oct 2026 13:00:00 GMT", "unchecked"),
+        ] {
+            assert_eq!(at(retrieved, date), status, "{date} for {retrieved}");
+        }
     }
 
     #[test]
@@ -734,6 +833,90 @@ mod tests {
                 "no Last-Modified or recorded ETag".into()
             )
         );
+    }
+
+    #[test]
+    fn outage_status_codes_and_redirects_are_unchecked() {
+        let url = "https://www.aasb.gov.au/admin/file/AASB16.pdf";
+        let source = Source {
+            source_url: url.into(),
+            ..bare_source()
+        };
+        for status in [403, 429, 500, 502, 503, 504, 526] {
+            let head = dated("Fri, 25 Dec 2026 01:00:00 GMT", status);
+            let (told, _, reason) = judge(&source, "2026-10-15", &head);
+            assert_eq!((told, reason), ("unchecked", format!("HTTP {status}")));
+        }
+        let redirect = Head {
+            url: "https://www.era.gov.au/".into(),
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..dated("Thu, 24 Dec 2026 03:16:40 GMT", 200)
+        };
+        assert_eq!(
+            judge(&source, "2026-10-15", &redirect),
+            (
+                "unchecked",
+                "redirected",
+                "redirected to https://www.era.gov.au/, which is not this file".into()
+            )
+        );
+    }
+
+    #[test]
+    fn html_interstitials_are_unchecked_even_with_matching_etag() {
+        let url = "https://www.aasb.gov.au/admin/file/AASB16.pdf";
+        let source = Source {
+            source_url: url.into(),
+            etag: Some("\"same\"".into()),
+            ..bare_source()
+        };
+        let want = (
+            "unchecked",
+            "web_page",
+            "expected a PDF, got Content-Type text/html".into(),
+        );
+        let new_html = Head {
+            url: url.into(),
+            content_type: Some("TEXT/HTML; charset=utf-8".into()),
+            ..dated("Fri, 25 Dec 2026 01:00:00 GMT", 200)
+        };
+        assert_eq!(judge(&source, "2026-10-15", &new_html), want);
+        let old_html = Head {
+            url: url.into(),
+            etag: Some("\"same\"".into()),
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+        };
+        assert_eq!(judge(&source, "2026-10-15", &old_html), want);
+        let pdf = Head {
+            url: url.into(),
+            content_type: Some("application/pdf".into()),
+            ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+        };
+        assert_eq!(judge(&source, "2026-10-15", &pdf).0, "current");
+    }
+
+    #[test]
+    fn http_head_extracts_content_type_for_outage_pages() {
+        let (base, _) = serve(|_, path| {
+            match path {
+            "/outage.pdf" => {
+                "200 OK\r\nContent-Type: text/html; charset=utf-8\r\nLast-Modified: Fri, 25 Dec 2026 01:00:00 GMT".into()
+            }
+            _ => "200 OK\r\nContent-Type: application/pdf\r\nLast-Modified: Mon, 13 Sep 2021 02:54:11 GMT".into(),
+        }
+        });
+        let outage_url = format!("{base}/outage.pdf");
+        let ok_url = format!("{base}/ok.pdf");
+        let root = snapshot(&[(&outage_url, None), (&ok_url, None)], Some("2026-10-15"));
+        let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
+        assert_eq!(result["sources"][0]["status"], "unchecked");
+        assert_eq!(
+            result["sources"][0]["reason"],
+            "expected a PDF, got Content-Type text/html"
+        );
+        assert_eq!(result["sources"][1]["status"], "current");
+        assert_eq!(exit_code(&result), 3);
     }
 
     #[test]
