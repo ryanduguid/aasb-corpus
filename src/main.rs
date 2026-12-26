@@ -2,11 +2,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
-use std::path::{Component, Path};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 mod checklist;
@@ -46,14 +46,39 @@ struct Document {
     page_count: u32,
     pages_sha256: String,
 }
-fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+fn hash(bytes: &[u8]) -> String {
+    hex_digest(Sha256::digest(bytes))
+}
 fn file_hash(path: &Path) -> Result<String> {
-    Ok(hash(&fs::read(path)?))
+    let mut reader = BufReader::with_capacity(65_536, File::open(path)?);
+    let mut hasher = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(hex_digest(hasher.finalize()));
+        }
+        let len = chunk.len();
+        hasher.update(chunk);
+        reader.consume(len);
+    }
+}
+/// Upper bound for `source/manifest.json` so an oversized manifest cannot exhaust memory.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("Download manifest exceeds {limit} bytes").into());
+    }
+    Ok(bytes)
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
@@ -84,6 +109,9 @@ fn valid_sha(value: &str) -> Result<()> {
 
 // Adapted from fadden/as_at.py::_literal and quote_in_text at the recorded upstream revision.
 fn literal(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
     text.nfkc().collect::<String>().replace('\u{2010}', "-")
 }
 
@@ -128,52 +156,101 @@ fn contains_quote(text: &str, quote: &str) -> bool {
     false
 }
 
-/// Grades a quotation against one page, strongest first: `exact` bytes; `normalised` under
-/// the compatibility rules or after collapsing whitespace; `partial` for the longest run of
-/// consecutive quotation words; otherwise `none`. Comparison stays case-sensitive.
-fn grade_quote(quote: &str, text: &str) -> Result<Value> {
-    let norm_quote = literal(quote);
-    let quote_words: Vec<&str> = norm_quote.split_whitespace().collect();
-    if quote_words.is_empty() {
-        return Err("a blank quotation is not valid".into());
-    }
-    let norm_text = literal(text);
-    let page_words: Vec<&str> = norm_text.split_whitespace().collect();
-    if page_words.len() > MAX_PAGE_WORDS {
-        return Err("an indexed page over 4,096 words is not graded; rebuild the index".into());
-    }
-    if contains_quote(text, quote) {
-        return Ok(json!({"grade":"exact"}));
-    }
-    if ((norm_text != text || norm_quote != quote) && contains_quote(&norm_text, &norm_quote))
-        || page_words
-            .windows(quote_words.len())
-            .any(|window| window == quote_words)
-    {
-        return Ok(json!({"grade":"normalised"}));
-    }
-    // Longest common run of words: run[j] is the run ending at quotation word j.
-    let (mut length, mut end) = (0, 0);
-    let mut run = vec![0; quote_words.len() + 1];
-    for &word in &page_words {
-        for j in (1..=quote_words.len()).rev() {
-            run[j] = if quote_words[j - 1] == word {
-                run[j - 1] + 1
-            } else {
-                0
-            };
-            if run[j] > length {
-                (length, end) = (run[j], j);
-            }
+struct QuoteScratch {
+    run: Vec<usize>,
+    seen: Vec<u64>,
+    step: u64,
+}
+
+impl QuoteScratch {
+    fn new(quote_len: usize) -> Self {
+        Self {
+            run: vec![0; quote_len + 1],
+            seen: vec![0; quote_len + 1],
+            step: 0,
         }
     }
-    if length < PARTIAL_MIN_WORDS {
-        return Ok(json!({"grade":"none"}));
+}
+
+/// Precomputed normalised quotation and descending 1-based word positions for sparse DP.
+struct PreparedQuote<'a> {
+    raw: &'a str,
+    norm: &'a str,
+    words: &'a [&'a str],
+    positions: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> PreparedQuote<'a> {
+    fn new(raw: &'a str, norm: &'a str, words: &'a [&'a str]) -> Result<Self> {
+        if words.is_empty() {
+            return Err("a blank quotation is not valid".into());
+        }
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, &word) in words.iter().enumerate().rev() {
+            positions.entry(word).or_default().push(idx + 1);
+        }
+        Ok(Self {
+            raw,
+            norm,
+            words,
+            positions,
+        })
     }
-    Ok(
-        json!({"grade":"partial","matched_words":length,"quote_words":quote_words.len(),
-        "first_matched_word":end - length + 1}),
-    )
+
+    fn longest_run(&self, page_words: &[&str], scratch: &mut QuoteScratch) -> (usize, usize) {
+        // Advance past the previous page's last step so no run carries over.
+        scratch.step += 2;
+        let (mut length, mut end) = (0, 0);
+        for &word in page_words {
+            let step = scratch.step;
+            scratch.step += 1;
+            if let Some(indices) = self.positions.get(word) {
+                for &j in indices {
+                    let prev = if scratch.seen[j - 1] == step - 1 {
+                        scratch.run[j - 1]
+                    } else {
+                        0
+                    };
+                    let next = prev + 1;
+                    scratch.run[j] = next;
+                    scratch.seen[j] = step;
+                    if next > length {
+                        (length, end) = (next, j);
+                    }
+                }
+            }
+        }
+        (length, end)
+    }
+
+    fn grade(&self, text: &str, scratch: &mut QuoteScratch) -> Result<Value> {
+        let norm_text = literal(text);
+        let page_words: Vec<&str> = norm_text.split_whitespace().collect();
+        if page_words.len() > MAX_PAGE_WORDS {
+            return Err("an indexed page over 4,096 words is not graded; rebuild the index".into());
+        }
+        if contains_quote(text, self.raw) {
+            return Ok(json!({"grade":"exact"}));
+        }
+        if ((norm_text != text || self.norm != self.raw) && contains_quote(&norm_text, self.norm))
+            || page_words
+                .windows(self.words.len())
+                .any(|window| window == self.words)
+        {
+            return Ok(json!({"grade":"normalised"}));
+        }
+        if self.words.len() < PARTIAL_MIN_WORDS {
+            return Ok(json!({"grade":"none"}));
+        }
+        let (length, end) = self.longest_run(&page_words, scratch);
+        if length < PARTIAL_MIN_WORDS {
+            return Ok(json!({"grade":"none"}));
+        }
+        Ok(
+            json!({"grade":"partial","matched_words":length,"quote_words":self.words.len(),
+            "first_matched_word":end - length + 1}),
+        )
+    }
 }
 
 fn grade_rank(grade: &Value) -> (usize, u64) {
@@ -259,7 +336,11 @@ fn build_staged(root: &Path, staging: &Path, target: &Path) -> Result<Value> {
         return Err("extraction document coverage differs".into());
     }
     let mut connection = Connection::open(staging)?;
-    connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+    connection.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA journal_mode=OFF;
+        PRAGMA synchronous=OFF; PRAGMA cache_size=-65536;",
+    )?;
+    let second_reader = SecondReaderIndex::load(root)?;
     let transaction = connection.transaction()?;
     schema(&transaction)?;
     let mut page_count = 0;
@@ -268,13 +349,24 @@ fn build_staged(root: &Path, staging: &Path, target: &Path) -> Result<Value> {
         let aliases = grouped
             .remove(document.sha256.as_str())
             .ok_or("missing or duplicate document identity")?;
-        page_count += index_document(&transaction, root, &catalogue, document, &aliases)?;
+        page_count += index_document(
+            &transaction,
+            root,
+            &catalogue,
+            document,
+            &aliases,
+            second_reader.as_ref(),
+        )?;
     }
     finish_tables(&transaction, &catalogue)?;
     transaction.commit()?;
+    connection.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
     check_integrity(&connection)?;
     // Every statement is finished by here, so closing cannot fail; dropping closes it.
     drop(connection);
+    // Flush pages written under synchronous=OFF before exposing the file by rename.
+    let attempt = fs::OpenOptions::new().write(true).open(staging)?;
+    attempt.sync_all()?;
     fs::rename(staging, target)?;
     Ok(
         json!({"documents":extraction.documents.len(),"source_files":sources.files.len(),"pages":page_count,"index":target}),
@@ -324,31 +416,42 @@ fn insert_pages(
     document: &Document,
     page_path: &Path,
 ) -> Result<Vec<Page>> {
+    let mut reader = BufReader::with_capacity(65_536, File::open(page_path)?);
+    let mut hasher = Sha256::new();
+    let mut line = Vec::new();
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO pages(document_sha256,page,text,text_sha256,provenance,needs_review)
+        VALUES (?1,?2,?3,?4,?5,?6)",
+    )?;
     let mut pages = Vec::new();
     let mut expected = 1;
-    for line in BufReader::new(File::open(page_path)?).lines() {
-        let page: Page = serde_json::from_str(&line?)?;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        hasher.update(&line);
+        let page: Page = serde_json::from_slice(&line)?;
         if page.page != expected {
             return Err("missing, duplicated or reordered page".into());
         }
-        let attempt = connection.execute(
-            "INSERT INTO pages(document_sha256,page,text,text_sha256,provenance,needs_review)
-            VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
-                document.sha256,
-                page.page,
-                page.text,
-                hash(page.text.as_bytes()),
-                page.provenance,
-                page.needs_review || page.text.trim().is_empty()
-            ],
-        );
+        let attempt = statement.execute(params![
+            document.sha256,
+            page.page,
+            page.text,
+            hash(page.text.as_bytes()),
+            page.provenance,
+            page.needs_review || page.text.trim().is_empty()
+        ]);
         attempt?;
         pages.push(page);
         expected += 1;
     }
-    if expected != document.page_count + 1 || file_hash(page_path)? != document.pages_sha256 {
+    if expected != document.page_count + 1 {
         return Err("page coverage differs or extraction changed during indexing".into());
+    }
+    if hex_digest(hasher.finalize()) != document.pages_sha256 {
+        return Err("extracted pages changed".into());
     }
     Ok(pages)
 }
@@ -407,6 +510,7 @@ fn index_document(
     catalogue: &Value,
     document: &Document,
     aliases: &[&Source],
+    second_reader: Option<&SecondReaderIndex>,
 ) -> Result<u64> {
     if aliases
         .iter()
@@ -418,9 +522,6 @@ fn index_document(
         .join("extracted")
         .join(&document.sha256)
         .join("pages.jsonl");
-    if file_hash(&page_path)? != document.pages_sha256 {
-        return Err("extracted pages changed".into());
-    }
     let alias_json: Vec<Value> = aliases
         .iter()
         .map(|source| json!({"filename":source.filename,"source_url":source.source_url}))
@@ -438,7 +539,10 @@ fn index_document(
     );
     attempt?;
     let pages = insert_pages(connection, document, &page_path)?;
-    let reading = second_reading(root, &document.sha256, pages.len())?;
+    let reading = match second_reader {
+        Some(index) => index.reading(&document.sha256, pages.len())?,
+        None => None,
+    };
     let readings = reading.as_ref().map(|(_, texts)| texts.as_slice());
     insert_paragraphs(connection, &document.sha256, &pages, readings)?;
     insert_citations(connection, &document.sha256, &metadata, &pages)?;
@@ -1151,7 +1255,7 @@ fn search_sql(table: &str, options: &QueryOptions, compare: bool) -> String {
         "p.document_sha256,{page},
         snippet({table},0,'[',']',' … ',40),{detail},p.needs_review,d.aliases,d.metadata"
     );
-    if options.version.is_some() || options.standard.is_some() {
+    if options.version.is_some() {
         let body = if compare {
             format!(",p.text,bm25({table}) AS score")
         } else {
@@ -1164,25 +1268,25 @@ fn search_sql(table: &str, options: &QueryOptions, compare: bool) -> String {
         };
         // Limit FTS to the document's row range passed as ?5 and ?6. The hash
         // still excludes unrelated rows in snapshots where documents are interleaved.
-        let filter = if options.version.is_some() {
-            format!("p.document_sha256=?2 AND {table}.rowid BETWEEN ?5 AND ?6")
-        } else {
-            "p.document_sha256 IN (SELECT value FROM json_each(?2))".to_owned()
-        };
         return format!(
             "SELECT {fields}{body} FROM {table} JOIN {content} p ON p.id={table}.rowid
             JOIN documents d ON d.sha256=p.document_sha256
-            WHERE {table} MATCH ?1 AND {filter}
+            WHERE {table} MATCH ?1 AND p.document_sha256=?2 AND {table}.rowid BETWEEN ?5 AND ?6
             ORDER BY {order},p.document_sha256,{position} LIMIT ?3 OFFSET ?4"
         );
     }
+    let filter = if options.standard.is_some() {
+        " AND p.document_sha256 IN (SELECT value FROM json_each(?2))"
+    } else {
+        ""
+    };
     // Rank narrow rows first. Keep the second MATCH on the selected rowids
     // so snippet() sees the same query without rendering discarded results.
     format!(
         "WITH hits AS MATERIALIZED (
             SELECT p.id,bm25({table}) AS score,p.document_sha256 AS sha,{position} AS pos
             FROM {table} JOIN {content} p ON p.id={table}.rowid
-            WHERE {table} MATCH ?1
+            WHERE {table} MATCH ?1{filter}
             ORDER BY score,sha,pos LIMIT ?3 OFFSET ?4
         )
         SELECT {fields}
@@ -1452,6 +1556,13 @@ struct Reading {
     text: String,
 }
 
+struct SecondReaderIndex {
+    reader_label: String,
+    folder: PathBuf,
+    documents: HashMap<String, (u32, String)>,
+    failures: HashSet<String>,
+}
+
 fn check_second_reader(root: &Path, manifest: &SecondReader) -> Result<()> {
     if manifest.schema_version != 1
         || manifest.reader != "pypdf"
@@ -1459,20 +1570,77 @@ fn check_second_reader(root: &Path, manifest: &SecondReader) -> Result<()> {
     {
         return Err("unsupported second-reader manifest".into());
     }
-    let source_path = root.join("source/manifest.json");
-    if file_hash(&source_path)? != manifest.source_manifest_sha256 {
+    let source_bytes = read_bounded(&root.join("source/manifest.json"), MAX_MANIFEST_BYTES)?;
+    if hash(&source_bytes) != manifest.source_manifest_sha256 {
         return Err("second reading was made from a different source manifest".into());
     }
-    let sources: Sources = read_json(&source_path)?;
-    let expected: std::collections::BTreeSet<_> =
-        sources.files.iter().map(|s| s.sha256.as_str()).collect();
-    let mut covered = std::collections::BTreeSet::new();
+    let sources: Sources = serde_json::from_slice(&source_bytes)?;
+    let expected: HashSet<&str> = sources.files.iter().map(|s| s.sha256.as_str()).collect();
+    let mut covered = HashSet::with_capacity(expected.len());
     let recorded = manifest.documents.iter().map(|d| d.sha256.as_str());
     let failed = manifest.failures.iter().map(|f| f.sha256.as_str());
     if !recorded.chain(failed).all(|digest| covered.insert(digest)) || covered != expected {
         return Err("second reading does not cover each source document exactly once".into());
     }
     Ok(())
+}
+
+impl SecondReaderIndex {
+    fn load(root: &Path) -> Result<Option<Self>> {
+        let folder = root.join("second-reader");
+        if !folder.exists() {
+            return Ok(None);
+        }
+        let manifest: SecondReader = read_json(&folder.join("manifest.json"))?;
+        check_second_reader(root, &manifest)?;
+        let reader_label = format!("{} {}", manifest.reader, manifest.reader_version);
+        let documents = manifest
+            .documents
+            .into_iter()
+            .map(|d| (d.sha256, (d.page_count, d.pages_sha256)))
+            .collect();
+        let failures = manifest.failures.into_iter().map(|f| f.sha256).collect();
+        Ok(Some(Self {
+            reader_label,
+            folder,
+            documents,
+            failures,
+        }))
+    }
+
+    fn reading(&self, sha: &str, page_count: usize) -> Result<Option<(String, Vec<String>)>> {
+        if self.failures.contains(sha) {
+            return Ok(None);
+        }
+        let (expected_pages, expected_sha) = self
+            .documents
+            .get(sha)
+            .ok_or("document is not in the second reading")?;
+        let path = self.folder.join(sha).join("pages.jsonl");
+        let mut reader = BufReader::with_capacity(65_536, File::open(path)?);
+        let mut hasher = Sha256::new();
+        let mut line = Vec::new();
+        let mut pages = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            hasher.update(&line);
+            let reading: Reading = serde_json::from_slice(&line)?;
+            if reading.page as usize != pages.len() + 1 {
+                return Err("second reading has a missing, duplicated or reordered page".into());
+            }
+            pages.push(reading.text);
+        }
+        if hex_digest(hasher.finalize()) != *expected_sha {
+            return Err("second-reader pages changed".into());
+        }
+        if pages.len() != page_count || *expected_pages as usize != page_count {
+            return Err("second-reader page coverage differs".into());
+        }
+        Ok(Some((self.reader_label.clone(), pages)))
+    }
 }
 
 /// Loads one PDF's independent page texts from `tools/second_reader.py`. `None` means the
@@ -1483,39 +1651,10 @@ fn second_reading(
     sha: &str,
     page_count: usize,
 ) -> Result<Option<(String, Vec<String>)>> {
-    let folder = root.join("second-reader");
-    if !folder.exists() {
-        return Ok(None);
+    match SecondReaderIndex::load(root)? {
+        Some(index) => index.reading(sha, page_count),
+        None => Ok(None),
     }
-    let manifest: SecondReader = read_json(&folder.join("manifest.json"))?;
-    check_second_reader(root, &manifest)?;
-    if manifest.failures.iter().any(|f| f.sha256 == sha) {
-        return Ok(None);
-    }
-    let document = manifest
-        .documents
-        .iter()
-        .find(|d| d.sha256 == sha)
-        .ok_or("document is not in the second reading")?;
-    let bytes = fs::read(folder.join(sha).join("pages.jsonl"))?;
-    if hash(&bytes) != document.pages_sha256 {
-        return Err("second-reader pages changed".into());
-    }
-    let mut pages = Vec::new();
-    for line in std::str::from_utf8(&bytes)?.lines() {
-        let reading: Reading = serde_json::from_str(line)?;
-        if reading.page as usize != pages.len() + 1 {
-            return Err("second reading has a missing, duplicated or reordered page".into());
-        }
-        pages.push(reading.text);
-    }
-    if pages.len() != page_count || document.page_count as usize != page_count {
-        return Err("second-reader page coverage differs".into());
-    }
-    Ok(Some((
-        format!("{} {}", manifest.reader, manifest.reader_version),
-        pages,
-    )))
 }
 
 fn aliases_metadata(connection: &Connection, sha: &str) -> Result<(String, String, u32)> {
@@ -1792,9 +1931,9 @@ fn source_problems(root: &Path, sha: &str, aliases: &Value) -> Result<Vec<String
     let mut problems = Vec::new();
     for alias in names {
         let name = filename(alias["filename"].as_str().unwrap_or_default())?;
-        match fs::read(root.join("source").join(name)) {
+        match file_hash(&root.join("source").join(name)) {
             Err(_) => problems.push(format!("Source PDF file {name} is missing or unreadable.")),
-            Ok(bytes) if hash(&bytes) != sha => problems.push(format!(
+            Ok(digest) if digest != sha => problems.push(format!(
                 "Source PDF file {name} no longer matches the document hash."
             )),
             Ok(_) => {}
@@ -1808,12 +1947,16 @@ fn graded_pages(
     sha: &str,
     number: Option<u32>,
     quote: &str,
+    norm: &str,
+    words: &[&str],
 ) -> Result<Vec<Value>> {
     let attempt = connection.prepare(
         "SELECT page,text,text_sha256,provenance,needs_review FROM pages
         WHERE document_sha256=?1 AND (?2 IS NULL OR page=?2) ORDER BY page",
     );
     let mut statement = attempt?;
+    let mut prepared: Option<PreparedQuote<'_>> = None;
+    let mut scratch = QuoteScratch::new(words.len());
     let mut pages = Vec::new();
     for row in statement.query_map(params![sha, number], |r| {
         Ok((
@@ -1828,7 +1971,12 @@ fn graded_pages(
         if hash(text.as_bytes()) != digest {
             return Err("indexed text digest differs".into());
         }
-        let mut result = grade_quote(quote, &text)?;
+        let quote_data = match prepared.take() {
+            Some(p) => p,
+            None => PreparedQuote::new(quote, norm, words)?,
+        };
+        let mut result = quote_data.grade(&text, &mut scratch)?;
+        prepared = Some(quote_data);
         result["pdf_page"] = json!(page);
         result["page_text_sha256"] = json!(digest);
         result["provenance"] = json!(provenance);
@@ -1856,11 +2004,13 @@ fn verify_quote(
             "a quotation over 16,384 characters is not graded; quote a shorter passage".into(),
         );
     }
-    if literal(quote).split_whitespace().count() > MAX_QUOTE_WORDS {
+    let norm = literal(quote);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() > MAX_QUOTE_WORDS {
         return Err("a quotation over 2,048 words is not graded; quote a shorter passage".into());
     }
     let (aliases, metadata, _) = aliases_metadata(connection, sha)?;
-    let mut pages = graded_pages(connection, sha, number, quote)?;
+    let mut pages = graded_pages(connection, sha, number, quote, &norm, &words)?;
     let best = pages.iter().map(grade_rank).max().unwrap_or_default();
     let mut result = if number.is_some() {
         pages.swap_remove(0)
@@ -1960,9 +2110,13 @@ fn check_derived(root: &Path, connection: &Connection) -> Result<()> {
         .prepare("SELECT sha256,metadata FROM documents")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
+    let second_reader = SecondReaderIndex::load(root)?;
     for (sha, metadata) in documents {
         let pages = document_pages(connection, &sha)?;
-        let reading = second_reading(root, &sha, pages.len())?;
+        let reading = match second_reader.as_ref() {
+            Some(index) => index.reading(&sha, pages.len())?,
+            None => None,
+        };
         let readings = reading.as_ref().map(|(_, texts)| texts.as_slice());
         check_paragraphs(connection, &sha, &pages, readings)?;
         let citations = if schema >= 4 {
@@ -2337,6 +2491,13 @@ mod tests {
         assert!(!root.join("index.sqlite3").exists());
         // A failed build must not leave a staging file that blocks a corrected rebuild.
         assert!(!root.join("index.sqlite3.partial").exists());
+    }
+    fn grade_quote(quote: &str, text: &str) -> Result<Value> {
+        let norm = literal(quote);
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        let prepared = PreparedQuote::new(quote, &norm, &words)?;
+        let mut scratch = QuoteScratch::new(prepared.words.len());
+        prepared.grade(text, &mut scratch)
     }
     fn grade(quote: &str, text: &str) -> Value {
         grade_quote(quote, text).unwrap()["grade"].clone()
@@ -3477,6 +3638,139 @@ mod tests {
         assert_eq!(
             problems,
             ["No source PDF file is recorded for this document."]
+        );
+    }
+
+    #[test]
+    fn file_hash_streams_files_larger_than_one_chunk() {
+        let root = fixture();
+        let path = root.join("source/large.bin");
+        let bytes: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(file_hash(&path).unwrap(), hash(&bytes));
+    }
+
+    /// Reference dense DP matching the original `grade_quote` recurrence and tie-breaking.
+    fn dense_longest_run(quote_words: &[&str], page_words: &[&str]) -> (usize, usize) {
+        let (mut length, mut end) = (0, 0);
+        let mut run = vec![0; quote_words.len() + 1];
+        for &word in page_words {
+            for j in (1..=quote_words.len()).rev() {
+                run[j] = if quote_words[j - 1] == word {
+                    run[j - 1] + 1
+                } else {
+                    0
+                };
+                if run[j] > length {
+                    (length, end) = (run[j], j);
+                }
+            }
+        }
+        (length, end)
+    }
+
+    #[test]
+    fn sparse_dp_matches_dense_dp_across_pages_and_ties() {
+        let cases = [
+            ("a", "b"),
+            ("a a b a a b", "a b"),
+            ("x a b c a b c y", "a b c"),
+            ("w0 w1 w2 w3 w4 w5", "w3 w4 w5"),
+            ("w0 w1 w2 w3 w4 w5", "w0 w1 w2"),
+            ("a b a b c d e f", "c d a b a b"),
+            (
+                "of\u{fb01}ce 40\u{2010}1 rule four five",
+                "office 40-1 rule",
+            ),
+            ("a b c d e a b c d e", "z a b c d x a b c d"),
+        ];
+        for (quote, page) in cases {
+            let norm_q = literal(quote);
+            let norm_p = literal(page);
+            let q_words: Vec<&str> = norm_q.split_whitespace().collect();
+            let prepared = PreparedQuote::new(quote, &norm_q, &q_words).unwrap();
+            let p_words: Vec<&str> = norm_p.split_whitespace().collect();
+            let mut scratch = QuoteScratch::new(prepared.words.len());
+            assert_eq!(
+                prepared.longest_run(&p_words, &mut scratch),
+                dense_longest_run(prepared.words, &p_words),
+                "quote={quote:?} page={page:?}"
+            );
+            // A second page starting with the tail of 'quote' must not continue the
+            // first page's run.
+            let next_page = ["w4", "w5"];
+            assert_eq!(
+                prepared.longest_run(&next_page, &mut scratch),
+                dense_longest_run(prepared.words, &next_page),
+                "cross-page quote={quote:?}"
+            );
+        }
+        assert!(PreparedQuote::new("  ", "  ", &[]).is_err());
+        assert_eq!(grade("one two", "three four"), "none");
+    }
+
+    #[test]
+    fn sparse_dp_matches_dense_dp_on_random_inputs() {
+        let vocab = ["a", "b", "c", "d"];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_word = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            vocab[((seed >> 32) as usize) % vocab.len()]
+        };
+        for _ in 0..40 {
+            let quote = (0..18).map(|_| next_word()).collect::<Vec<_>>().join(" ");
+            let norm_q = literal(&quote);
+            let q_words: Vec<&str> = norm_q.split_whitespace().collect();
+            let prepared = PreparedQuote::new(&quote, &norm_q, &q_words).unwrap();
+            let mut scratch = QuoteScratch::new(prepared.words.len());
+            for _ in 0..5 {
+                let page: Vec<&str> = (0..25).map(|_| next_word()).collect();
+                assert_eq!(
+                    prepared.longest_run(&page, &mut scratch),
+                    dense_longest_run(prepared.words, &page)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_and_verify_reuse_second_reader_index() {
+        let root = fixture();
+        let sha = hash(SOURCE);
+        let folder = root.join("second-reader");
+        fs::create_dir_all(folder.join(&sha)).unwrap();
+        let reading = "{\"page\":1,\"text\":\"A fabricated lease liability\"}\n";
+        fs::write(folder.join(&sha).join("pages.jsonl"), reading).unwrap();
+        let manifest = json!({
+            "schema_version": 1,
+            "reader": "pypdf",
+            "reader_version": "0-test",
+            "source_manifest_sha256": file_hash(&root.join("source/manifest.json")).unwrap(),
+            "documents": [{
+                "sha256": sha,
+                "page_count": 1,
+                "pages_sha256": hash(reading.as_bytes()),
+            }],
+            "failures": [],
+        });
+        fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
+        build(&root).unwrap();
+        let connection = open(&root).unwrap();
+        assert_eq!(verify(&root, &connection).unwrap()["verified"], true);
+    }
+
+    #[test]
+    fn read_bounded_enforces_byte_limit() {
+        let root = fixture();
+        let path = root.join("bounded.json");
+        fs::write(&path, b"12345678").unwrap();
+        assert_eq!(read_bounded(&path, 8).unwrap(), b"12345678");
+        fs::write(&path, b"123456789").unwrap();
+        assert_eq!(
+            read_bounded(&path, 8).unwrap_err().to_string(),
+            "Download manifest exceeds 8 bytes"
         );
     }
 }

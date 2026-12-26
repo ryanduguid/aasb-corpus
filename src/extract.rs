@@ -1,19 +1,17 @@
 //! `extract SNAPSHOT`: reads each source PDF once with pdf-inspector, runs offline OCR only
 //! on the pages it flags, and stages `extracted.partial/` before renaming it to `extracted/`.
-use super::{Document, Result, file_hash, filename, hash};
+use super::{Document, MAX_MANIFEST_BYTES, Result, file_hash, filename, hash, read_bounded};
 use aasb_corpus::Page;
 use pdf_inspector::vision::{ModelDownloadPolicy, OcrPdfOptions, process_pdf_with_ocr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// The pdf-inspector release `Cargo.lock` holds; a test keeps the two equal.
 const EXTRACTOR_VERSION: &str = "1.27.2";
-/// Upper bound for `source/manifest.json` so an oversized manifest cannot exhaust memory.
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One page as pdf-inspector's native reader returns it; `page` counts from 0.
 pub(crate) struct Native {
@@ -223,15 +221,6 @@ struct ValidatedEntry<'a> {
     filename: &'a str,
     sha256: &'a str,
     page_count: u64,
-}
-
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("Download manifest exceeds {limit} bytes").into());
-    }
-    Ok(bytes)
 }
 
 fn parse_manifest(bytes: &[u8]) -> Result<SourceManifest> {
