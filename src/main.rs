@@ -1674,6 +1674,20 @@ fn require_paragraph_table(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn stored_paragraph_sql(label: Option<&str>) -> &'static str {
+    if label.is_some() {
+        // Select by label first. Otherwise SQLite can walk the whole PDF in ordinal order.
+        "WITH matches AS MATERIALIZED (
+            SELECT ordinal,label,candidate FROM paragraphs WHERE document_sha256=?1 AND label=?2
+        )
+        SELECT ordinal,label,candidate FROM matches
+        WHERE ordinal BETWEEN ?3 AND ?4 ORDER BY ordinal"
+    } else {
+        "SELECT ordinal,label,candidate FROM paragraphs WHERE document_sha256=?1
+        AND ordinal BETWEEN ?3 AND ?4 ORDER BY ordinal"
+    }
+}
+
 /// One PDF's stored paragraphs with ordinals in `range`, as `(ordinal, label, candidate)`.
 fn stored_paragraphs(
     connection: &Connection,
@@ -1681,11 +1695,7 @@ fn stored_paragraphs(
     label: Option<&str>,
     range: (i64, i64),
 ) -> Result<Vec<(i64, String, Value)>> {
-    let attempt = connection.prepare(
-        "SELECT ordinal,label,candidate FROM paragraphs WHERE document_sha256=?1
-        AND (?2 IS NULL OR label=?2) AND ordinal BETWEEN ?3 AND ?4 ORDER BY ordinal",
-    );
-    let mut statement = attempt?;
+    let mut statement = connection.prepare(stored_paragraph_sql(label))?;
     let rows = statement.query_map(params![sha, label, range.0, range.1], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
     })?;
@@ -3213,6 +3223,39 @@ mod tests {
         }
         finish_tables(&connection, &json!({})).unwrap();
         (connection, sha)
+    }
+
+    #[test]
+    fn label_lookup_skips_unrelated_rows_and_preserves_reading_order() -> Result<()> {
+        use rusqlite::StatementStatus;
+
+        let (connection, sha) = ordered_paragraph_fixture();
+        for ordinal in [27, 26, -1] {
+            connection.execute(
+                "INSERT INTO paragraphs VALUES(NULL,?1,?2,'35',1,0,'{}','')",
+                params![sha, ordinal],
+            )?;
+        }
+        let range = (0, i64::MAX);
+        let lookup = || stored_paragraphs(&connection, &sha, Some("35"), range);
+        let rows = lookup()?;
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [26, 27]);
+
+        let miss_steps = || -> Result<i32> {
+            let label = Some("99");
+            let mut query = connection.prepare(stored_paragraph_sql(label))?;
+            let found = query.exists(params![sha, label, range.0, range.1])?;
+            assert!(!found, "the fixture has no paragraph 99");
+            Ok(query.get_status(StatementStatus::VmStep))
+        };
+        let indexed = miss_steps()?;
+        connection.execute_batch("DROP INDEX paragraphs_label; PRAGMA user_version=3;")?;
+        assert_eq!(lookup()?, rows);
+        assert!(
+            indexed < miss_steps()?,
+            "a missing label should use the index"
+        );
+        Ok(())
     }
 
     fn assert_shortlist_slices(
