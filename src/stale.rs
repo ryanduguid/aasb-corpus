@@ -3,6 +3,7 @@
 use super::{Result, Source, Sources, metadata_for, read_json};
 use crate::derived::days_in_month;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -131,65 +132,85 @@ fn text_media_type(content_type: Option<&str>) -> Option<&str> {
         .then_some(media)
 }
 
-/// The status and reason for one source. An answer reached after a redirect to a path that
-/// no longer ends in the source URL's file name (case-sensitive) is `unchecked`: the final
-/// URL's headers describe some other page. A recorded strong ETag decides when the publisher
-/// sends a strong one; otherwise a `Last-Modified` after the retrieval date ends in
-/// `Australia/Sydney` (from 13:00 UTC that day in AEDT or 14:00 UTC in AEST) marks the
-/// source as possibly stale. One on the retrieval date itself is `unchecked`: the manifest records no time, so
-/// whether the change came before or after the download is not known. A weak ETag (`W/`)
-/// can match changed bytes, so it never decides. A 404 or 410 means the source URL no
-/// longer leads to the file, even when it is reached after a redirect, so it may be stale.
-fn judge(source: &Source, retrieved: &str, head: &Head) -> (&'static str, String) {
-    if matches!(head.status, 404 | 410) {
-        return ("may_be_stale", removed(source, head));
-    }
-    if !(200..300).contains(&head.status) {
-        return ("unchecked", format!("HTTP {}", head.status));
-    }
-    if file_name(&head.url) != file_name(&source.source_url) {
-        let reason = format!("redirected to {}, which is not this file", head.url);
-        return ("unchecked", reason);
-    }
-    if let Some(media) = text_media_type(head.content_type.as_deref()) {
-        return (
-            "unchecked",
-            format!(
-                "expected a PDF, got Content-Type {}",
-                media.to_ascii_lowercase()
-            ),
-        );
+/// A source's `status`, `cause` and `reason`.
+type Verdict = (&'static str, &'static str, String);
+
+/// The verdict on an answer that does not deliver the file, or `None` when it does. A 404 or
+/// 410 means the source URL no longer leads to the file, even when it is reached after a
+/// redirect, so it may be stale. Any other such answer, as during a publisher's outage, says
+/// nothing about the file and is `unchecked`: a failing server (5xx), a refused request, a
+/// redirect to a path that no longer ends in the source URL's file name (case-sensitive), or
+/// a web page in the PDF's place. The headers of those last 2 describe some other page.
+fn undelivered(source: &Source, head: &Head) -> Option<Verdict> {
+    let (cause, reason) = match head.status {
+        404 | 410 => return Some(("may_be_stale", "removed", removed(source, head))),
+        status @ 500.. => ("server_error", format!("HTTP {status}")),
+        status if !(200..300).contains(&status) => ("refused", format!("HTTP {status}")),
+        _ if file_name(&head.url) != file_name(&source.source_url) => (
+            "redirected",
+            format!("redirected to {}, which is not this file", head.url),
+        ),
+        _ => {
+            let media = text_media_type(head.content_type.as_deref())?.to_ascii_lowercase();
+            (
+                "web_page",
+                format!("expected a PDF, got Content-Type {media}"),
+            )
+        }
+    };
+    Some(("unchecked", cause, reason))
+}
+
+/// The verdict on one source. An answer that does not deliver the file is `undelivered`'s. A
+/// recorded strong ETag decides when the publisher sends a strong one; otherwise a
+/// `Last-Modified` after the retrieval date ends in `Australia/Sydney` (from 13:00 UTC that
+/// day in AEDT or 14:00 UTC in AEST) marks the source as possibly stale. One on the retrieval
+/// date itself is `unchecked`: the manifest records no time, so whether the change came before
+/// or after the download is not known. A weak ETag (`W/`) can match changed bytes, so it never
+/// decides.
+fn judge(source: &Source, retrieved: &str, head: &Head) -> Verdict {
+    if let Some(verdict) = undelivered(source, head) {
+        return verdict;
     }
     if let (Some(recorded), Some(current)) = (&source.etag, &head.etag)
         && !recorded.starts_with("W/")
         && !current.starts_with("W/")
     {
         return if recorded == current {
-            ("current", "ETag unchanged".into())
+            ("current", "unchanged", "ETag unchanged".into())
         } else {
-            (
-                "may_be_stale",
-                format!("ETag {current} differs from {recorded}"),
-            )
+            let reason = format!("ETag {current} differs from {recorded}");
+            ("may_be_stale", "changed", reason)
         };
     }
     let Some(text) = &head.last_modified else {
-        return ("unchecked", "no Last-Modified or recorded ETag".into());
+        let reason = "no Last-Modified or recorded ETag".into();
+        return ("unchecked", "undecided", reason);
     };
     let (start, end) = sydney_day_utc(retrieved);
     match http_date(text) {
         Some(modified) if modified >= end => (
             "may_be_stale",
+            "changed",
             format!("modified {text}, after the {retrieved} retrieval"),
         ),
         Some(modified) if modified >= start => (
             "unchecked",
+            "undecided",
             format!(
                 "modified {text}, on the {retrieved} retrieval date: before or after the download is not known"
             ),
         ),
-        Some(_) => ("current", format!("not modified since {retrieved}")),
-        None => ("unchecked", format!("Last-Modified not read: {text}")),
+        Some(_) => (
+            "current",
+            "unchanged",
+            format!("not modified since {retrieved}"),
+        ),
+        None => (
+            "unchecked",
+            "undecided",
+            format!("Last-Modified not read: {text}"),
+        ),
     }
 }
 
@@ -234,6 +255,7 @@ fn source_result(
         "sha256":source.sha256,"versions":versions});
     if timeout.is_zero() {
         result["status"] = json!("unchecked");
+        result["cause"] = json!("not_requested");
         result["reason"] = json!("not requested: the run's deadline had passed");
         return (result, false);
     }
@@ -241,12 +263,15 @@ fn source_result(
         Ok(head) => head,
         Err(error) => {
             result["status"] = json!("unchecked");
+            result["cause"] = json!("request_failed");
             result["reason"] = json!(error.to_string());
             return (result, false);
         }
     };
-    let (status, reason) = judge(source, retrieved, &head);
+    let (status, cause, reason) = judge(source, retrieved, &head);
     result["status"] = json!(status);
+    result["cause"] = json!(cause);
+    result["http_status"] = json!(head.status);
     result["reason"] = json!(reason);
     result["last_modified"] = json!(head.last_modified);
     result["etag"] = json!(head.etag);
@@ -275,6 +300,15 @@ pub(crate) fn command(root: &Path, extra: &[String]) -> Result<Value> {
         return Err("usage: aasb-corpus stale SNAPSHOT".into());
     }
     check(root, TIMEOUT, DEADLINE)
+}
+
+/// How many sources have each cause.
+fn causes(results: &[Value]) -> BTreeMap<&str, usize> {
+    let mut causes = BTreeMap::new();
+    for cause in results.iter().filter_map(|result| result["cause"].as_str()) {
+        *causes.entry(cause).or_insert(0) += 1;
+    }
+    causes
 }
 
 /// Checks every source URL in the snapshot's manifest, `WORKERS` at a time, each within
@@ -323,7 +357,7 @@ pub(crate) fn check(root: &Path, timeout: Duration, deadline: Duration) -> Resul
     Ok(
         json!({"retrieved_date":retrieved,"offline":!answered && !results.is_empty(),
         "documents":results.len(),"may_be_stale":count("may_be_stale"),
-        "unchecked":count("unchecked"),"sources":results}),
+        "unchecked":count("unchecked"),"causes":causes(&results),"sources":results}),
     )
 }
 
@@ -515,6 +549,7 @@ mod tests {
             "not modified since 2026-10-15"
         );
         assert_eq!(result["sources"][1]["reason"], "ETag unchanged");
+        assert_eq!(result["causes"], json!({"unchanged":2}));
         assert_eq!(exit_code(&result), 0);
     }
 
@@ -538,6 +573,105 @@ mod tests {
         assert_eq!([elsewhere, case], ["unchecked", "unchecked"]);
         assert_eq!(result["unchecked"], 2);
         assert_eq!(exit_code(&result), 3);
+    }
+
+    #[test]
+    fn an_outage_is_unchecked_and_never_hides_a_removed_url() {
+        // Every date but the removed URL's would read as current.
+        let (base, _) = serve(|base, path| {
+            let date = "Last-Modified: Mon, 13 Sep 2021 02:54:11 GMT";
+            match path {
+                "/" => format!("200 OK\r\n{date}"),
+                "/busy.pdf" => format!("503 Service Unavailable\r\n{date}"),
+                "/head.pdf" => format!("405 Method Not Allowed\r\n{date}"),
+                "/notice.pdf" => format!("200 OK\r\nContent-Type: text/html\r\n{date}"),
+                "/gone.pdf" => "410 Gone".into(),
+                _ => format!("302 Found\r\nLocation: {base}/"),
+            }
+        });
+        let urls = ["home", "busy", "head", "notice", "gone"].map(|n| format!("{base}/{n}.pdf"));
+        let files = urls.each_ref().map(|url| (url.as_str(), None));
+        let run = |files| {
+            let root = snapshot(files, Some("2026-10-15"));
+            check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap()
+        };
+        let outage = run(&files[..4]);
+        let sources = outage["sources"].as_array().unwrap();
+        let told = sources
+            .iter()
+            .map(|s| json!([s["status"], s["cause"], s["http_status"], s["reason"]]));
+        let home = format!("redirected to {base}/, which is not this file");
+        assert_eq!(
+            Value::Array(told.collect()),
+            json!([
+                ["unchecked", "redirected", 200, home],
+                ["unchecked", "server_error", 503, "HTTP 503"],
+                ["unchecked", "refused", 405, "HTTP 405"],
+                [
+                    "unchecked",
+                    "web_page",
+                    200,
+                    "expected a PDF, got Content-Type text/html"
+                ],
+            ])
+        );
+        assert_eq!(outage["offline"], false);
+        assert_eq!(exit_code(&outage), 3);
+        let mixed = run(&files);
+        assert_eq!(
+            mixed["causes"],
+            json!({"redirected":1,"refused":1,"removed":1,"server_error":1,"web_page":1})
+        );
+        assert_eq!(exit_code(&mixed), 2);
+    }
+
+    #[test]
+    fn a_status_without_the_file_is_never_current() {
+        // The date alone would read as current.
+        let at = |status| {
+            let head = dated("Mon, 13 Sep 2021 02:54:11 GMT", status);
+            let (status, cause, _) = judge(&bare_source(), "2026-10-15", &head);
+            (status, cause)
+        };
+        for status in [200, 206, 299] {
+            assert_eq!(at(status), ("current", "unchanged"), "{status}");
+        }
+        for status in [404, 410] {
+            assert_eq!(at(status), ("may_be_stale", "removed"), "{status}");
+        }
+        for status in [500, 502, 503, 504, 522, 530] {
+            assert_eq!(at(status), ("unchecked", "server_error"), "{status}");
+        }
+        for status in [199, 300, 304, 401, 403, 405, 408, 429, 451, 499] {
+            assert_eq!(at(status), ("unchecked", "refused"), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_text_answer_is_a_web_page_whatever_its_date_or_etag() {
+        let source = Source {
+            etag: Some("\"a\"".into()),
+            ..bare_source()
+        };
+        let at = |kind: Option<&str>| {
+            let head = Head {
+                etag: Some("\"a\"".into()),
+                content_type: kind.map(str::to_owned),
+                ..dated("Mon, 13 Sep 2021 02:54:11 GMT", 200)
+            };
+            let (status, cause, _) = judge(&source, "2026-10-15", &head);
+            (status, cause)
+        };
+        for kind in ["text/html", "Text/HTML; charset=utf-8", "text/plain"] {
+            assert_eq!(at(Some(kind)), ("unchecked", "web_page"), "{kind}");
+        }
+        for kind in [
+            None,
+            Some("application/pdf"),
+            Some("application/octet-stream"),
+        ] {
+            assert_eq!(at(kind), ("current", "unchanged"), "{kind:?}");
+        }
     }
 
     #[test]
@@ -599,7 +733,7 @@ mod tests {
             assert_eq!(at(retrieved, date).0, status, "{date} for {retrieved}");
         }
         assert_eq!(
-            at("2026-10-15", "Thu, 15 Oct 2026 04:00:00 GMT").1,
+            at("2026-10-15", "Thu, 15 Oct 2026 04:00:00 GMT").2,
             concat!(
                 "modified Thu, 15 Oct 2026 04:00:00 GMT, on the 2026-10-15 retrieval date: ",
                 "before or after the download is not known"
@@ -682,6 +816,7 @@ mod tests {
             judge(&source, "2026-10-15", &moved),
             (
                 "may_be_stale",
+                "removed",
                 "redirected to https://a.test/home, which the publisher no longer serves (HTTP 404)"
                     .into()
             )
@@ -692,7 +827,11 @@ mod tests {
         };
         assert_eq!(
             judge(&source, "2026-10-15", &silent),
-            ("unchecked", "no Last-Modified or recorded ETag".into())
+            (
+                "unchecked",
+                "undecided",
+                "no Last-Modified or recorded ETag".into()
+            )
         );
     }
 
@@ -705,10 +844,8 @@ mod tests {
         };
         for status in [403, 429, 500, 502, 503, 504, 526] {
             let head = dated("Fri, 25 Dec 2026 01:00:00 GMT", status);
-            assert_eq!(
-                judge(&source, "2026-10-15", &head),
-                ("unchecked", format!("HTTP {status}"))
-            );
+            let (told, _, reason) = judge(&source, "2026-10-15", &head);
+            assert_eq!((told, reason), ("unchecked", format!("HTTP {status}")));
         }
         let redirect = Head {
             url: "https://www.era.gov.au/".into(),
@@ -719,6 +856,7 @@ mod tests {
             judge(&source, "2026-10-15", &redirect),
             (
                 "unchecked",
+                "redirected",
                 "redirected to https://www.era.gov.au/, which is not this file".into()
             )
         );
@@ -734,6 +872,7 @@ mod tests {
         };
         let want = (
             "unchecked",
+            "web_page",
             "expected a PDF, got Content-Type text/html".into(),
         );
         let new_html = Head {
@@ -796,9 +935,18 @@ mod tests {
             ("W/\"x\"", "\"x\""),
             ("\"x\"", "W/\"x\""),
         ] {
-            let status = judge(&source(recorded), "2026-10-15", &head(served)).0;
-            assert_eq!(status, "may_be_stale", "{recorded} then {served}");
+            let (status, cause, reason) = judge(&source(recorded), "2026-10-15", &head(served));
+            assert_eq!((status, cause), ("may_be_stale", "changed"));
+            assert!(reason.starts_with("modified"), "{recorded} then {served}");
         }
+        assert_eq!(
+            judge(&source("\"y\""), "2026-10-15", &head("\"x\"")),
+            (
+                "may_be_stale",
+                "changed",
+                "ETag \"x\" differs from \"y\"".into()
+            )
+        );
     }
 
     #[test]
@@ -810,6 +958,8 @@ mod tests {
         let result = check(&root, Duration::from_secs(5), Duration::from_secs(60)).unwrap();
         assert_eq!(result["sources"][0]["status"], "unchecked");
         assert_eq!(result["offline"], true);
+        assert_eq!(result["causes"], json!({"request_failed":1}));
+        assert!(result["sources"][0].get("http_status").is_none());
         assert_eq!(exit_code(&result), 3);
 
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -893,6 +1043,7 @@ mod tests {
             sources[9]["reason"],
             "not requested: the run's deadline had passed"
         );
+        assert_eq!(sources[9]["cause"], "not_requested");
         assert_eq!(result["offline"], true);
         assert_eq!(exit_code(&result), 3);
         drop(silent);

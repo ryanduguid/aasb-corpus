@@ -23,7 +23,7 @@ Extract local AASB PDFs into page records and search them through a Rust CLI and
 
 ## Install and connect an MCP client
 
-Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attaches a prebuilt `aasb-corpus` executable for 6 targets, with `SHA256SUMS`, SBOMs and signed build provenance. Each archive holds the executable at its top level beside `LICENSE`, `NOTICE` and `README.md`. Whichever route installs it, the snapshot it searches is built locally (see [Run](#run)).
+Each [release](https://github.com/ryanduguid/aasb-corpus/releases/latest) attaches a prebuilt `aasb-corpus` executable for 6 targets, with `SHA256SUMS`, SBOMs and signed build provenance. Each archive holds the executable at its top level beside `LICENSE`, `NOTICE` and `README.md`. Whichever route installs it, the snapshot it searches is built locally from PDFs you supply. A first snapshot also needs a source build with `extract`, which the released executables leave out (see [Rebuild a new snapshot](#rebuild-a-new-snapshot)).
 
 | Platform | Archive |
 | --- | --- |
@@ -291,19 +291,36 @@ Other repositories can invoke this executable or read the SQLite database direct
 & .\target\release\aasb-corpus.exe stale '<snapshot-dir>'
 ```
 
-The AASB's site is always current; a snapshot is a copy made on one day. `stale SNAPSHOT` sends one HEAD request to each `source_url` in `source/manifest.json`, following redirects, 4 at a time, with 20 seconds for each and 3 minutes for the whole run, and downloads no content. It needs no index. Each source gets a `status` and a `reason`, with its catalogue `versions` (standard and version label), the publisher's `last_modified` and `etag`, and a `final_url` when a redirect ended elsewhere:
+The AASB's site is always current; a snapshot is a copy made on one day. `stale SNAPSHOT` sends one HEAD request to each `source_url` in `source/manifest.json`, following redirects, 4 at a time, with 20 seconds for each and 3 minutes for the whole run, and downloads no content. It needs no index. Each source gets a `status`, a `cause` and a `reason`, with its catalogue `versions` (standard and version label). If the publisher answered, it also gets the final `http_status`, the `last_modified` and `etag` sent with it, and a `final_url` when a redirect ended elsewhere:
 
 - `may_be_stale`: the publisher answers HTTP 404 or 410 for the URL, after any redirect (when the redirect ended at another path, the reason names it), its strong `ETag` differs from a strong `etag` the manifest records for the file, or, with no such pair to compare, its `Last-Modified` falls after the manifest's `retrieved_date` has ended in `Australia/Sydney` (from 13:00 UTC that day in AEDT or 14:00 UTC in AEST, using the post-2008 DST rule).
 - `current`: the strong `ETag` pair matches, or `Last-Modified` falls before the retrieval date began in `Australia/Sydney` (13:00 UTC the day before in AEDT or 14:00 UTC in AEST, using the post-2008 DST rule). A weak `ETag` (`W/"…"`) can match changed bytes, so it never decides.
-- `unchecked`: `Last-Modified` falls on the retrieval date itself (the manifest records no time, so whether the change came before or after the download is not known), a source not yet requested when the 3 minutes end, no answer within the time (`offline` is true when no source answered; a manifest with no files is not offline), another HTTP status (such as `403`, `429` or `5xx` outage codes), a redirect to a path whose last segment differs (case-sensitively, ignoring any query or fragment) from the source URL's, such as a site's home page or portal notice, whose headers describe another page (the reason names the final URL), a `200 OK` response with a `text/*` `Content-Type` (such as an HTML maintenance or security-outage page served at a PDF URL), or no valid `Last-Modified` and no strong `ETag` pair to compare.
+- `unchecked`: the answer does not show whether the file changed. The `cause` says why.
+
+`causes` counts the sources with each cause:
+
+| `cause` | `status` | What happened |
+| --- | --- | --- |
+| `unchanged` | `current` | The `ETag` or date shows no change. |
+| `changed` | `may_be_stale` | The `ETag` differs or the date is later. |
+| `removed` | `may_be_stale` | HTTP 404 or 410. |
+| `server_error` | `unchecked` | HTTP 500 or above: the publisher's server is failing. |
+| `refused` | `unchecked` | Any other HTTP status outside 200 to 299, such as 403, 405 or 429. |
+| `redirected` | `unchecked` | A redirect to a path whose last segment differs (case-sensitively, ignoring any query or fragment) from the source URL's, such as a site's home page. Its headers describe another page. |
+| `web_page` | `unchecked` | The URL answers with a `text/` content type, such as an HTML notice in the PDF's place. |
+| `undecided` | `unchecked` | `Last-Modified` falls on the retrieval date itself (the manifest records no time, so whether the change came before or after the download is not known), or there is no valid `Last-Modified` and no strong `ETag` pair to compare. |
+| `request_failed` | `unchecked` | No HTTP answer within the time, or the connection failed. `offline` is true when no source answered; a manifest with no files is not offline. |
+| `not_requested` | `unchecked` | The 3 minutes ended first. |
+
+**During a publisher outage** a source that answers with an error, a redirect elsewhere or a web page is not reported as `current`. Many sources on one host with `server_error`, `redirected` or `web_page` point to an outage rather than a change to the files. An outage that answers HTTP 404 reads as `removed`. On 25 December 2026 the `2026-10-15` manifest gave 33 `unchanged` and 158 `redirected`, all of the 158 from `aasb.gov.au` to `https://www.era.gov.au/`, and exited 3. A redirect to a home page looks the same for a file that was removed, so run the check again once the publisher restores its links and follow up any URL that still redirects. [Get the source PDFs](#get-the-source-pdfs) covers where to find a copy meanwhile. A snapshot already built stays searchable offline.
+
+`stale` cannot check a PDF address on the Federal Register of Legislation. On 25 December 2026 the Register answered HEAD requests with HTTP 405 (`refused`), even for an address with no PDF, or for a recently downloaded PDF with HTTP 200 and no `Last-Modified` or `ETag` (`undecided`). Check the title's compilations on the Register instead.
 
 The command exits 2 when any source may be stale, 3 when none may be but some are unchecked (including a run the 3-minute limit cut short), 1 on an error such as a manifest without `retrieved_date`, and 0 when every source is current. A manifest may record each file's `etag` from its download; the `2026-10-15` manifest records none, so its sources are compared by date. A source URL names one compilation, so the check finds a file the publisher changed or removed at that URL; a later compilation published at a new URL is not found, so check the catalogue's version listings too. Windows and macOS use the system's TLS and certificate store.
 
 ## Rebuild a new snapshot
 
-Copy the authorised PDFs, download manifest and catalogue into a new snapshot with the same layout, then run extraction, the second reader (from a Python environment with pypdf) and the build. Extraction refuses an existing output directory.
-
-Where pre-2025 PDF links hosted on `aasb.gov.au` are unavailable on the AASB portal due to website outages (whilst digital text and post-2025 `standards.aasb.gov.au` PDFs remain live), download registered pre-2025 Standards as PDFs from the [Federal Register of Legislation](https://www.legislation.gov.au/) by searching for `AASB` or `AASB <number>` in Title/Name and record each downloaded URL and SHA-256 digest in `source/manifest.json`. Existing snapshots whose `source_url` points at an unavailable `aasb.gov.au` PDF remain searchable offline; `stale` reports non-2xx outage responses other than 404/410, redirects to a different path and `200 OK` `text/*` pages as `unchecked` rather than `may_be_stale` or `current` (exiting 3 when no source is `may_be_stale`).
+Copy the authorised PDFs, download manifest and catalogue into a new snapshot with the same layout ([Get the source PDFs](#get-the-source-pdfs) shows a first one), then run extraction, the second reader (from a Python environment with pypdf) and the build. Extraction refuses an existing output directory.
 
 Extraction is a maintainer step and is not in the released binaries. Build it with `cargo build --locked --release --features extract` on Windows, macOS or glibc Linux; a static musl build cannot load the native libraries. It needs the pinned PDFium and ONNX Runtime libraries, named by absolute path in `PDFIUM_LIB_PATH` and `ORT_DYLIB_PATH`; it refuses to start when either is unset, relative or missing, so neither loads from the working directory. The PP-OCRv6 Small models come from pdf-inspector's model cache (`PDF_INSPECTOR_MODEL_CACHE`); extraction never downloads a model. The CI step 'Fetch the OCR runtime by digest' lists the pinned versions and SHA-256 digests:
 
@@ -316,6 +333,52 @@ python -X utf8 tools/second_reader.py '<new-snapshot>'
 The extractor verifies each source hash before and after reading it, checks every page index, uses offline OCR only where pdf-inspector requests it and retains review flags. It stages extraction in `extracted.partial/` and renames it only when every document succeeded; a failed document is listed under `failures` in the staged manifest. Indexing checks input hashes and complete document/page coverage, builds and checks FTS5 in one transaction, then promotes a new index. Failed stages are retained for inspection and never replace a completed snapshot.
 
 `tools/second_reader.py` stages its output and adds `second-reader/` to a snapshot; it refuses an existing output folder. Run it before `build`: the build places labels from it, so adding or changing it afterwards makes `verify` ask for a rebuild. A missing, unreadable or changed source file, a `page_count` in the source manifest that is not a positive integer or differs between entries with one SHA-256, or a source manifest that changes during the run, stops it with nothing promoted. Only a PDF whose verified bytes pypdf cannot read, or reads with a different page count, is listed under `failures` with its hash; its paragraphs report `found_unconfirmed`.
+
+### Get the source PDFs
+
+No command downloads a PDF. Get each one from the [AASB standards portal](https://standards.aasb.gov.au/). On 25 December 2026 the portal said that PDFs linked to the AASB website were unavailable because of security issues, that the links would be restored and that PDFs issued since the start of 2025 remained available at `standards.aasb.gov.au`.
+
+If a standard's PDF link is down, use the copy on the [Federal Register of Legislation](https://www.legislation.gov.au/) (FRL). It covers registered standards only.
+
+1. Search the Register in 'Name' for the standard, such as `AASB 116`, and open the title.
+2. Choose the compilation by its start date, which is often the day before the date the AASB says the version applies from. This held for 95 of the 104 compilations checked on 25 December 2026. Do not take the latest one without checking that it is the version you need.
+3. Download its PDF. The address repeats the start date: `https://www.legislation.gov.au/<title ID>/<start date>/<start date>/text/original/pdf`. An address with `latest` in place of the dates returned a web page to a command line download.
+4. Record the file in `source/manifest.json` with the address you used, its SHA-256 and its number of PDF pages.
+
+The Register's PDF can be the same file as the AASB's. On 25 December 2026, 134 of the 158 `aasb.gov.au` files in the `2026-10-15` snapshot had a Register PDF of the same size and page count. All 12 downloaded to compare had the same SHA-256. The other 24 had no such match. Compare the hash with any earlier record: a different SHA-256 is a different document to this tool, so earlier citations, page numbers and quotation checks do not carry over to it.
+
+A first snapshot starts with 3 files. This example uses the AASB 116 compilation that starts on 31 December 2022, saved as `source/AASB116-F2023C00192.pdf`. `source/manifest.json` describes the PDF, and `stale` needs its `retrieved_date`:
+
+```json
+{
+  "retrieved_date": "2026-12-25",
+  "files": [
+    {
+      "filename": "AASB116-F2023C00192.pdf",
+      "source_url": "https://www.legislation.gov.au/F2015L01572/2022-12-31/2022-12-31/text/original/pdf",
+      "sha256": "0646458b6cfaba125fbadc1cd9b27c72067d0d82e2ff580aa2f48a31dcee3183",
+      "page_count": 23
+    }
+  ]
+}
+```
+
+`catalogue.json` names the standard and version. Its `download_url` must equal the manifest's `source_url`, or the PDF is indexed without them:
+
+```json
+{
+  "retrieved_date": "2026-12-25",
+  "versions": [
+    {
+      "standard": "AASB 116",
+      "version_label": "AASB 116 compilation 6, 31 December 2022",
+      "download_url": "https://www.legislation.gov.au/F2015L01572/2022-12-31/2022-12-31/text/original/pdf"
+    }
+  ]
+}
+```
+
+Add `applies_to_periods_text` to a version only with the wording the portal gives for it, here `Applies to periods beginning on or after 1 January 2023 but before 1 January 2027`. Without it, `validity` and `superseded` stay empty. Then run the 3 commands above.
 
 ## Checks
 
